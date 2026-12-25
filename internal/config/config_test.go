@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadExampleConfig(t *testing.T) {
@@ -420,6 +421,8 @@ models:
 		{"mode name collides", "modes:\n  qwen:\n    default: a\n    options:\n      a: glimmer\n", "name collides"},
 		{"alias collides model alias", base + "    aliases: [fast]\n" + "modes:\n  a4500:\n    alias: fast\n    default: qwen\n    options:\n      qwen: qwen\n", "alias \"fast\" collides"},
 		{"no options", "modes:\n  a4500:\n    default: qwen\n    options: {}\n", "at least one option"},
+		{"reserved off option", "modes:\n  a4500:\n    default: qwen\n    options:\n      qwen: qwen\n      off: glimmer\n", "reserved for unloading"},
+		{"model shared by two modes", "modes:\n  m1:\n    default: a\n    options:\n      a: qwen\n  m2:\n    default: b\n    options:\n      b: qwen\n", "already owned by mode"},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -446,5 +449,82 @@ modes:
 				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestParseHardenedModeAndK8sFields(t *testing.T) {
+	cfg, err := Parse([]byte(`
+server:
+  listen_addr: ":8080"
+scheduler:
+  mode_state_file: /var/lib/vramsched/modes.json
+models:
+  - name: qwen
+    engine: k8s_pod
+    default_params:
+      temperature: 0.7
+      top_p: 0.8
+    warmup:
+      path: /completion
+      body: '{"prompt":"hi"}'
+    k8s_pod:
+      image: llama:latest
+      resources:
+        requests:
+          memory: 13Gi
+          nvidia.com/gpu: "1"
+        limits:
+          memory: 18Gi
+          nvidia.com/gpu: "1"
+  - name: glimmer
+    engine: mock
+modes:
+  a4500:
+    alias: local-a4500
+    default: qwen
+    keep_warm: true
+    auto_wake: true
+    options:
+      qwen: qwen
+      glimmer: glimmer
+`))
+	if err != nil {
+		t.Fatalf("Parse valid hardened config: %v", err)
+	}
+	if !cfg.Modes["a4500"].KeepWarmEnabled() || !cfg.Modes["a4500"].AutoWakeEnabled() {
+		t.Fatalf("mode flags = %+v", cfg.Modes["a4500"])
+	}
+	if !cfg.Models[0].K8sPod.AdoptRunningEnabled() {
+		t.Fatal("expected adopt_running to default to true")
+	}
+	if cfg.Models[0].K8sPod.Resources.Requests["nvidia.com/gpu"] != "1" {
+		t.Fatalf("resources = %+v", cfg.Models[0].K8sPod.Resources)
+	}
+	if cfg.Models[0].Warmup.Method != "POST" || cfg.Models[0].Warmup.Timeout.Duration() != 2*time.Minute {
+		t.Fatalf("warmup defaults = %+v", cfg.Models[0].Warmup)
+	}
+
+	if _, err := Parse([]byte(`
+server:
+  listen_addr: ":8080"
+models:
+  - name: m
+    engine: mock
+    default_params:
+      model: forbidden
+`)); err == nil || !strings.Contains(err.Error(), "must not set \"model\"") {
+		t.Fatalf("default_params model error = %v", err)
+	}
+
+	if _, err := Parse([]byte(`
+server:
+  listen_addr: ":8080"
+models:
+  - name: m
+    engine: mock
+    warmup:
+      path: relative
+`)); err == nil || !strings.Contains(err.Error(), "must start with /") {
+		t.Fatalf("warmup bad path error = %v", err)
 	}
 }

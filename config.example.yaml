@@ -45,6 +45,8 @@ scheduler:
   cancel_orphan_wakes: true
   # 0 means unlimited queued requests per model.
   max_queue_depth: 0
+  # Optional path to persist active mode selections across restarts.
+  mode_state_file: ""
 
 cluster:
   enabled: false
@@ -118,10 +120,13 @@ models:
 
 # Optional mutually exclusive model modes (a stable alias resolves to the
 # active option; switching evicts the other option's model and wakes the target).
+# Use option "off" to unload the GPU and return fast 503s until switched on.
 modes:
   a4500:
     alias: local-a4500
     default: qwen
+    keep_warm: true
+    auto_wake: false
     options:
       qwen: qwen2.5-7b-instruct
       coder: strata-coder-14b

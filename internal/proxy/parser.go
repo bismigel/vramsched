@@ -74,6 +74,14 @@ func ParseJSONModel(data []byte) (string, error) {
 // RewriteJSONModel replaces the top-level "model" field in the request body
 // and rewinds r.Body/ContentLength/GetBody.
 func RewriteJSONModel(r *http.Request, newModel string) error {
+	return RewriteJSONRequest(r, newModel, nil)
+}
+
+// RewriteJSONRequest optionally replaces the top-level "model" field (when
+// newModel != "") and injects any missing top-level default parameters from
+// defaultParams without overwriting caller-supplied fields, then rewinds
+// r.Body/ContentLength/GetBody.
+func RewriteJSONRequest(r *http.Request, newModel string, defaultParams map[string]any) error {
 	if r.Body == nil {
 		return errors.New("request body is empty")
 	}
@@ -86,17 +94,38 @@ func RewriteJSONModel(r *http.Request, newModel string) error {
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return fmt.Errorf("invalid JSON body: %w", err)
 	}
-	encodedModel, err := json.Marshal(newModel)
-	if err != nil {
-		return err
-	}
 	if payload == nil {
 		return errors.New("JSON body must be an object")
 	}
-	payload["model"] = encodedModel
-	rewritten, err := json.Marshal(payload)
-	if err != nil {
-		return err
+	changed := false
+	if newModel != "" {
+		encodedModel, err := json.Marshal(newModel)
+		if err != nil {
+			return err
+		}
+		payload["model"] = encodedModel
+		changed = true
+	}
+	for k, v := range defaultParams {
+		if k == "" || k == "model" {
+			continue
+		}
+		if _, exists := payload[k]; exists {
+			continue
+		}
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("marshal default_params[%q]: %w", k, err)
+		}
+		payload[k] = encoded
+		changed = true
+	}
+	rewritten := data
+	if changed {
+		rewritten, err = json.Marshal(payload)
+		if err != nil {
+			return err
+		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(rewritten))
 	r.ContentLength = int64(len(rewritten))

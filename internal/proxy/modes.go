@@ -1,7 +1,12 @@
 package proxy
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -9,12 +14,16 @@ import (
 	"github.com/bismigel/vramsched/internal/manager"
 )
 
+const modeOptionOff = "off"
+
 // ModeDef describes a switchable group of mutually exclusive models.
 type ModeDef struct {
-	Name    string
-	Alias   string
-	Default string
-	Options map[string]string // option name -> model id
+	Name     string
+	Alias    string
+	Default  string
+	Options  map[string]string // option name -> model id
+	KeepWarm bool
+	AutoWake bool
 }
 
 type modeEntry struct {
@@ -22,7 +31,11 @@ type modeEntry struct {
 	alias         string
 	defaultOption string
 	options       map[string]string
-	activeOption  string
+	keepWarm      bool
+	autoWake      bool
+	activeOption  string // option name or "off"
+	switching     bool
+	switchingTo   string
 }
 
 type modeSnapshot struct {
@@ -32,6 +45,10 @@ type modeSnapshot struct {
 	activeOption  string
 	activeModel   string
 	options       map[string]string
+	keepWarm      bool
+	autoWake      bool
+	switching     bool
+	switchingTo   string
 }
 
 type modeModelState struct {
@@ -48,6 +65,9 @@ type modeStatus struct {
 	DefaultOption string                    `json:"default_option"`
 	ActiveOption  string                    `json:"active_option"`
 	ActiveModel   string                    `json:"active_model"`
+	KeepWarm      bool                      `json:"keep_warm"`
+	Switching     bool                      `json:"switching,omitempty"`
+	SwitchingTo   string                    `json:"switching_to,omitempty"`
 	Options       map[string]string         `json:"options"`
 	ModelStates   map[string]modeModelState `json:"model_states,omitempty"`
 }
@@ -55,9 +75,83 @@ type modeStatus struct {
 type modeSetRequest struct {
 	Option string `json:"option,omitempty"`
 	Model  string `json:"model,omitempty"`
+	Off    bool   `json:"off,omitempty"`
+}
+
+type modeAccessError struct {
+	status     int
+	message    string
+	errType    string
+	code       string
+	retryAfter string
+}
+
+func (p *Proxy) loadModeStateFile() map[string]string {
+	if strings.TrimSpace(p.modeStateFile) == "" {
+		return nil
+	}
+	data, err := os.ReadFile(p.modeStateFile)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			p.logger.Warn("failed to read mode state file; using defaults", "path", p.modeStateFile, "error", err)
+		}
+		return nil
+	}
+	var saved map[string]string
+	if err := json.Unmarshal(data, &saved); err != nil {
+		p.logger.Warn("failed to decode mode state file; using defaults", "path", p.modeStateFile, "error", err)
+		return nil
+	}
+	return saved
+}
+
+func (p *Proxy) saveModeStateFile() {
+	path := strings.TrimSpace(p.modeStateFile)
+	if path == "" {
+		return
+	}
+	p.modeMu.RLock()
+	state := make(map[string]string, len(p.modes))
+	for name, me := range p.modes {
+		state[name] = me.activeOption
+	}
+	p.modeMu.RUnlock()
+
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		p.logger.Warn("failed to encode mode state file", "path", path, "error", err)
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		p.logger.Warn("failed to create mode state directory", "dir", dir, "error", err)
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".vramsched-modes-*.tmp")
+	if err != nil {
+		p.logger.Warn("failed to create temp mode state file", "path", path, "error", err)
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		p.logger.Warn("failed to write mode state file", "path", path, "error", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		p.logger.Warn("failed to close mode state file", "path", path, "error", err)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		p.logger.Warn("failed to commit mode state file", "path", path, "error", err)
+	}
 }
 
 func (p *Proxy) initModes(defs []ModeDef) {
+	saved := p.loadModeStateFile()
 	for _, def := range defs {
 		if def.Name == "" {
 			continue
@@ -72,24 +166,48 @@ func (p *Proxy) initModes(defs []ModeDef) {
 		}
 		active := def.Default
 		if _, ok := options[active]; !ok {
-			names := make([]string, 0, len(options))
-			for opt := range options {
-				names = append(names, opt)
-			}
-			sort.Strings(names)
+			names := sortedOptionNames(options)
 			if len(names) > 0 {
 				active = names[0]
 			}
 		}
+
+		// Reconcile initial active option:
+		// 1. Persisted mode state file takes precedence if still valid.
+		// 2. Otherwise, if exactly one option's model is already Active (e.g.
+		//    adopted running k8s_pod after scheduler restart), match live state.
+		if savedOpt, ok := saved[def.Name]; ok {
+			if savedOpt == modeOptionOff {
+				active = modeOptionOff
+			} else if _, valid := options[savedOpt]; valid {
+				active = savedOpt
+			}
+		} else if p.manager != nil {
+			var liveOpts []string
+			for _, opt := range sortedOptionNames(options) {
+				if ms, ok := p.manager.ModelSnapshot(options[opt]); ok && ms.State == driver.StateActive {
+					liveOpts = append(liveOpts, opt)
+				}
+			}
+			if len(liveOpts) == 1 {
+				active = liveOpts[0]
+			}
+		}
+
 		p.modes[def.Name] = &modeEntry{
 			name:          def.Name,
 			alias:         alias,
 			defaultOption: def.Default,
 			options:       options,
+			keepWarm:      def.KeepWarm,
+			autoWake:      def.AutoWake,
 			activeOption:  active,
 		}
 		p.modeIdentifiers[def.Name] = def.Name
 		p.modeIdentifiers[alias] = def.Name
+		for _, modelID := range options {
+			p.modelToMode[modelID] = def.Name
+		}
 	}
 }
 
@@ -106,13 +224,21 @@ func (p *Proxy) snapshotModeLocked(me *modeEntry) modeSnapshot {
 	for opt, target := range me.options {
 		options[opt] = target
 	}
+	activeModel := ""
+	if me.activeOption != "" && me.activeOption != modeOptionOff {
+		activeModel = me.options[me.activeOption]
+	}
 	return modeSnapshot{
 		name:          me.name,
 		alias:         me.alias,
 		defaultOption: me.defaultOption,
 		activeOption:  me.activeOption,
-		activeModel:   me.options[me.activeOption],
+		activeModel:   activeModel,
 		options:       options,
+		keepWarm:      me.keepWarm,
+		autoWake:      me.autoWake,
+		switching:     me.switching,
+		switchingTo:   me.switchingTo,
 	}
 }
 
@@ -124,6 +250,119 @@ func (p *Proxy) lookupMode(identifier string) (modeSnapshot, bool) {
 		return modeSnapshot{}, false
 	}
 	return p.snapshotModeLocked(me), true
+}
+
+// IsModelIdleExempt reports whether modelID is currently the active model of a
+// keep_warm mode and should be skipped by idle-TTL eviction.
+func (p *Proxy) IsModelIdleExempt(modelID string) bool {
+	p.modeMu.RLock()
+	defer p.modeMu.RUnlock()
+	modeName, ok := p.modelToMode[modelID]
+	if !ok {
+		return false
+	}
+	me := p.modes[modeName]
+	if me == nil || !me.keepWarm || me.activeOption == modeOptionOff {
+		return false
+	}
+	return me.options[me.activeOption] == modelID
+}
+
+// AutoWakeModes wakes the active option of every mode configured with
+// auto_wake: true (skipping modes that are currently off).
+func (p *Proxy) AutoWakeModes(ctx context.Context) {
+	for _, snap := range p.modeListSnapshots() {
+		if !snap.autoWake || snap.activeOption == modeOptionOff || snap.activeModel == "" {
+			continue
+		}
+		if !p.manager.HasModel(snap.activeModel) {
+			continue
+		}
+		if ms, ok := p.manager.ModelSnapshot(snap.activeModel); ok && ms.State == driver.StateActive {
+			continue
+		}
+		p.logger.Info("auto-waking active mode model", "mode", snap.name, "option", snap.activeOption, "model", snap.activeModel)
+		if err := p.manager.Wake(ctx, snap.activeModel, manager.PriorityInteractive); err != nil {
+			p.logger.Warn("auto-wake mode model failed", "mode", snap.name, "option", snap.activeOption, "model", snap.activeModel, "error", err)
+		}
+	}
+}
+
+// resolveRequestModel resolves static aliases and mode aliases and enforces
+// mode invariants:
+//   - requests arriving while a mode is switching fail fast with 503 Retry-After
+//   - requests targeting an off mode fail fast with 503 Retry-After
+//   - direct requests for an inactive option of a mode are rejected with 409
+func (p *Proxy) resolveRequestModel(requested string) (string, *modeAccessError) {
+	if p.modelAliases != nil {
+		if canonical, ok := p.modelAliases[requested]; ok {
+			requested = canonical
+		}
+	}
+
+	p.modeMu.RLock()
+	defer p.modeMu.RUnlock()
+
+	if me := p.modeByIdentifierLocked(requested); me != nil {
+		if me.switching {
+			return "", &modeAccessError{
+				status:     http.StatusServiceUnavailable,
+				message:    fmt.Sprintf("mode %q is switching to %q; retry shortly", me.name, me.switchingTo),
+				errType:    "service_unavailable",
+				code:       "mode_switching",
+				retryAfter: "5",
+			}
+		}
+		if me.activeOption == modeOptionOff || me.options[me.activeOption] == "" {
+			return "", &modeAccessError{
+				status:     http.StatusServiceUnavailable,
+				message:    fmt.Sprintf("mode %q is off; switch it on before sending requests", me.name),
+				errType:    "service_unavailable",
+				code:       "mode_off",
+				retryAfter: "5",
+			}
+		}
+		return me.options[me.activeOption], nil
+	}
+
+	if modeName, ok := p.modelToMode[requested]; ok {
+		me := p.modes[modeName]
+		if me != nil {
+			if me.switching {
+				return "", &modeAccessError{
+					status:     http.StatusServiceUnavailable,
+					message:    fmt.Sprintf("mode %q is switching to %q; retry shortly", me.name, me.switchingTo),
+					errType:    "service_unavailable",
+					code:       "mode_switching",
+					retryAfter: "5",
+				}
+			}
+			if me.activeOption == modeOptionOff {
+				return "", &modeAccessError{
+					status:     http.StatusServiceUnavailable,
+					message:    fmt.Sprintf("mode %q is off; switch it on before sending requests", me.name),
+					errType:    "service_unavailable",
+					code:       "mode_off",
+					retryAfter: "5",
+				}
+			}
+			activeModel := me.options[me.activeOption]
+			if activeModel != requested {
+				return "", &modeAccessError{
+					status:  http.StatusConflict,
+					message: fmt.Sprintf("model %q belongs to mode %q (active: %q -> %q); switch the mode first", requested, me.name, me.activeOption, activeModel),
+					errType: "conflict",
+					code:    "mode_inactive_model",
+				}
+			}
+		}
+	}
+
+	return requested, nil
+}
+
+func writeModeAccessError(w http.ResponseWriter, merr *modeAccessError) {
+	writeAPIError(w, merr.status, merr.message, merr.errType, merr.code, merr.retryAfter)
 }
 
 func (p *Proxy) modeListSnapshots() []modeSnapshot {
@@ -148,6 +387,9 @@ func (p *Proxy) buildModeStatus(snap modeSnapshot) modeStatus {
 		DefaultOption: snap.defaultOption,
 		ActiveOption:  snap.activeOption,
 		ActiveModel:   snap.activeModel,
+		KeepWarm:      snap.keepWarm,
+		Switching:     snap.switching,
+		SwitchingTo:   snap.switchingTo,
 		Options:       snap.options,
 		ModelStates:   make(map[string]modeModelState),
 	}
@@ -174,14 +416,13 @@ func (p *Proxy) buildModeStatus(snap modeSnapshot) modeStatus {
 
 func (p *Proxy) modeObject(id string, snap modeSnapshot) map[string]any {
 	st := p.buildModeStatus(snap)
-	state := ""
-	if ms, ok := st.ModelStates[snap.activeModel]; ok {
-		state = ms.State
+	state := string(driver.StateUnloaded)
+	if snap.activeModel != "" {
+		if ms, ok := st.ModelStates[snap.activeModel]; ok && ms.State != "" {
+			state = ms.State
+		}
 	}
-	if state == "" {
-		state = string(driver.StateUnloaded)
-	}
-	return map[string]any{
+	obj := map[string]any{
 		"id":            id,
 		"object":        "model",
 		"created":       0,
@@ -192,9 +433,15 @@ func (p *Proxy) modeObject(id string, snap modeSnapshot) map[string]any {
 		"alias":         snap.alias,
 		"active_option": snap.activeOption,
 		"active_model":  snap.activeModel,
+		"keep_warm":     snap.keepWarm,
 		"options":       snap.options,
 		"model_states":  st.ModelStates,
 	}
+	if snap.switching {
+		obj["switching"] = true
+		obj["switching_to"] = snap.switchingTo
+	}
+	return obj
 }
 
 func (p *Proxy) modeListObjects() []map[string]any {
@@ -264,8 +511,19 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Option = strings.TrimSpace(req.Option)
 	req.Model = strings.TrimSpace(req.Model)
+	if req.Off {
+		if req.Option != "" && !strings.EqualFold(req.Option, modeOptionOff) {
+			writeJSONError(w, http.StatusBadRequest, "provide either \"off\": true or an \"option\"", "invalid_request_error")
+			return
+		}
+		if req.Model != "" {
+			writeJSONError(w, http.StatusBadRequest, "provide either \"off\": true or a \"model\"", "invalid_request_error")
+			return
+		}
+		req.Option = modeOptionOff
+	}
 	if req.Option == "" && req.Model == "" {
-		writeJSONError(w, http.StatusBadRequest, "one of \"option\" or \"model\" is required", "invalid_request_error")
+		writeJSONError(w, http.StatusBadRequest, "one of \"option\", \"model\", or \"off\": true is required", "invalid_request_error")
 		return
 	}
 
@@ -279,9 +537,16 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 	}
 	optNames := sortedOptionNames(snap.options)
 
+	turningOff := strings.EqualFold(req.Option, modeOptionOff)
 	selectedOption := req.Option
 	targetModel := ""
-	if selectedOption != "" {
+	if turningOff {
+		if req.Model != "" {
+			writeJSONError(w, http.StatusBadRequest, "provide only one of \"option\" or \"model\"", "invalid_request_error")
+			return
+		}
+		selectedOption = modeOptionOff
+	} else if selectedOption != "" {
 		if req.Model != "" {
 			writeJSONError(w, http.StatusBadRequest, "provide only one of \"option\" or \"model\"", "invalid_request_error")
 			return
@@ -289,7 +554,7 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 		targetModel, ok = snap.options[selectedOption]
 		if !ok {
 			writeJSONError(w, http.StatusBadRequest,
-				"unknown option \""+selectedOption+"\"; valid options: "+strings.Join(optNames, ", "),
+				"unknown option \""+selectedOption+"\"; valid options: "+strings.Join(append(optNames, modeOptionOff), ", "),
 				"invalid_request_error")
 			return
 		}
@@ -303,21 +568,38 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 		}
 		if targetModel == "" {
 			writeJSONError(w, http.StatusBadRequest,
-				"model \""+req.Model+"\" is not an option of mode \""+snap.name+"\"; valid options: "+strings.Join(optNames, ", "),
+				"model \""+req.Model+"\" is not an option of mode \""+snap.name+"\"; valid options: "+strings.Join(append(optNames, modeOptionOff), ", "),
 				"invalid_request_error")
 			return
 		}
 	}
-	if !p.manager.HasModel(targetModel) {
+	if !turningOff && !p.manager.HasModel(targetModel) {
 		writeJSONError(w, http.StatusBadRequest, "model \""+targetModel+"\" is not hosted locally", "invalid_request_error")
 		return
 	}
+
+	// Gate incoming requests on this mode before checking in-flight counts so
+	// no new request can sneak in and re-wake an evicted model during the swap.
+	p.modeMu.Lock()
+	if me := p.modes[snap.name]; me != nil {
+		me.switching = true
+		me.switchingTo = selectedOption
+	}
+	p.modeMu.Unlock()
+	defer func() {
+		p.modeMu.Lock()
+		if me := p.modes[snap.name]; me != nil {
+			me.switching = false
+			me.switchingTo = ""
+		}
+		p.modeMu.Unlock()
+	}()
 
 	// Pre-check every model that must be switched out so a conflict never
 	// leaves the mode half-switched.
 	for _, opt := range optNames {
 		modelID := snap.options[opt]
-		if modelID == targetModel {
+		if !turningOff && modelID == targetModel {
 			continue
 		}
 		ms, exists := p.manager.ModelSnapshot(modelID)
@@ -342,7 +624,7 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 	// are mutually exclusive on the same GPU(s).
 	for _, opt := range optNames {
 		modelID := snap.options[opt]
-		if modelID == targetModel {
+		if !turningOff && modelID == targetModel {
 			continue
 		}
 		ms, exists := p.manager.ModelSnapshot(modelID)
@@ -355,16 +637,22 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := p.manager.Wake(r.Context(), targetModel, manager.PriorityInteractive); err != nil {
-		p.writeAcquireError(w, r, targetModel, err)
-		return
+	if !turningOff {
+		if err := p.manager.Wake(r.Context(), targetModel, manager.PriorityInteractive); err != nil {
+			p.writeAcquireError(w, r, targetModel, err)
+			return
+		}
 	}
 
 	p.modeMu.Lock()
 	if me := p.modes[snap.name]; me != nil {
 		me.activeOption = selectedOption
+		me.switching = false
+		me.switchingTo = ""
 	}
 	p.modeMu.Unlock()
+
+	p.saveModeStateFile()
 
 	updatedSnap, _ := p.lookupMode(snap.name)
 	writeJSON(w, http.StatusOK, p.buildModeStatus(updatedSnap))

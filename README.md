@@ -7,8 +7,8 @@ It exposes an OpenAI-compatible HTTP gateway, keeps an explicit finite state mac
 ## Features
 
 - **OpenAI-compatible proxy**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `GET /v1/models/{id}`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`
-- **Model aliases, upstream rewriting, and backend auth**: `models[].aliases` map friendly names to canonical models; `models[].upstream_model` rewrites the outgoing `"model"` field for JSON and multipart requests; `models[].api_key_env` injects a backend `Authorization: Bearer` header (client tokens are stripped before reaching local engines)
-- **Switchable modes**: `modes.<name>` groups mutually exclusive non-pinned models under a stable alias (`alias`, `default`, `options`); `POST /api/v1/modes/{name}` evicts the other option's model and wakes the selected one, so a gateway alias stays constant while the backing model changes
+- **Model aliases, upstream rewriting, default params, and backend auth**: `models[].aliases` map friendly names to canonical models; `models[].upstream_model` rewrites the outgoing `"model"` field for JSON and multipart requests; `models[].default_params` injects per-model JSON defaults (sampling, `reasoning_effort`, `chat_template_kwargs`) without overriding caller fields; `models[].warmup` runs an optional post-`/health` warmup call; `models[].api_key_env` injects a backend `Authorization: Bearer` header (client tokens are stripped before reaching local engines)
+- **Switchable modes**: `modes.<name>` groups mutually exclusive non-pinned models under a stable alias (`alias`, `default`, `keep_warm`, `auto_wake`, `options`); `POST /api/v1/modes/{name}` gates incoming requests with `503 Retry-After`, evicts other options to `Unloaded`, and wakes the target (or `off` to release the GPU); direct requests to inactive mode models fail with `409 Conflict`; optional `scheduler.mode_state_file` persists selection across restarts
 - **Zero-buffering SSE**: `httputil.ReverseProxy` with `FlushInterval: -1`
 - **Strict per-model FSM**: `Unloaded -> Starting -> Active -> SleepingL1/SleepingL2 -> Stopping -> Unloaded`
 - **Thundering-herd coalescing**: N concurrent requests for a sleeping model trigger exactly one driver `Acquire()`
@@ -20,7 +20,7 @@ It exposes an OpenAI-compatible HTTP gateway, keeps an explicit finite state mac
   - `mock`: in-process OpenAI-compatible mock server with SSE streaming
   - `vllm_sleep`: vLLM/Radiance `/is_sleeping`, `/sleep?level=1|2`, `/wake_up`, Level 2 `reload_weights` + `reset_prefix_cache`, post-wake `/health` wait, and safe reload on unknown sleep level
   - `process`: llama.cpp/Strata/Basalt subprocesses with `${PORT}` injection, `/health` polling, SIGTERM -> SIGKILL, structured line logging, and crash recovery (`OnExit` resets FSM to `Unloaded`)
-  - `k8s_pod`: native Kubernetes Pod per model using stdlib HTTP (no `client-go`), direct Pod IP routing, kubeconfig or in-cluster auth, volume mounts (PVC/hostPath), `runtimeClassName`, and GPU env injection
+  - `k8s_pod`: native Kubernetes Pod per model using stdlib HTTP (no `client-go`), direct Pod IP routing, kubeconfig or in-cluster auth, volume mounts (PVC/hostPath), `runtimeClassName`, container `resources` (`requests`/`limits`, including `nvidia.com/gpu`), `adopt_running` pod adoption across restarts, and GPU env injection
   - `pinned`: Whisper/TTS/embeddings passthrough, always active, never evicted
 - **Live telemetry**: per-GPU NVIDIA (`index,uuid,name,memory.*`) and AMD (`mem_info_vram_*`, `amd-smi` JSON with unit scaling), mixed-vendor `auto` detection, Linux `/proc/meminfo` `MemAvailable` (never `MemFree`), and a coalesced 250ms TTL cache with `CollectFresh` bypass
 - **VRAM/RAM-aware eviction**: LRU active models scoped to the target GPU, Level 1 vs Level 2 based on host `MemAvailable`, waits for live VRAM release
@@ -180,16 +180,20 @@ modes:
   a4500:
     alias: local-a4500
     default: qwen
+    keep_warm: true
+    auto_wake: true
     options:
       qwen: qwen4-35b-a3b
       glimmer: Muse-Glimmer-1.5-30B
 ```
 
-- Every option must reference an existing **non-pinned** model in the same config.
-- Requests to the mode alias (or mode name) resolve to the active option's model id and rewrite the outgoing `model` field accordingly.
-- `GET /api/v1/modes` / `GET /api/v1/modes/{name}` report the active option, active model, and live state of each option's model.
-- `POST /api/v1/modes/{name}` with `{"option":"glimmer"}` (or `{"model":"Muse-Glimmer-1.5-30B"}`) pre-checks in-flight/pinned models, evicts the other option's models to `Unloaded`, waits for that transition, then wakes the selected model. If a model has in-flight requests the switch returns `409 Conflict` without disturbing it.
-- On restart the mode returns to its configured `default` option.
+- Every option must reference an existing **non-pinned** model in the same config; option name `off` is reserved for unloading the GPU, and a model may belong to at most one mode.
+- Requests to the mode alias (or mode name) resolve to the active option's model id and rewrite the outgoing `model` field accordingly (plus any `models[].default_params`). Direct requests to an inactive mode option return `409 Conflict` so stray traffic cannot thrash the GPU.
+- `keep_warm` (default `true`) exempts the currently active mode option from `idle_ttl` eviction; `auto_wake` (default `false`) pre-warms the active option on scheduler startup.
+- `GET /api/v1/modes` / `GET /api/v1/modes/{name}` report the active option, active model, switching state, and live state of each option's model.
+- `POST /api/v1/modes/{name}` with `{"option":"glimmer"}`, `{"model":"Muse-Glimmer-1.5-30B"}`, or `{"option":"off"}` (or `{"off":true}`) gates incoming mode requests with fast `503 Retry-After`, pre-checks in-flight/pinned models (`409 Conflict` without disturbing in-flight work), evicts other options to `Unloaded`, then wakes the selected model.
+- Set `scheduler.mode_state_file` to persist the active selection across restarts; otherwise vramsched reconciles against any already-running adopted pod before falling back to `default`.
+- See `deploy/k3s/malunggay-a4500-example.yaml` for a full standalone k3s reference manifest (RBAC, NetworkPolicies, Ingress, `k8s_pod.resources`, `default_params`, and `warmup`).
 
 CLI:
 

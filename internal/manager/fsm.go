@@ -65,6 +65,14 @@ type RestingTargetSelector func(ctx context.Context, snap ModelSnapshot) (driver
 // StateChangeHook is invoked after a model transitions state.
 type StateChangeHook func(modelID string, from, to driver.State)
 
+// IdleExemptFunc reports whether a model should be skipped by idle-TTL
+// sweeping (for example, the active option of a keep_warm mode).
+type IdleExemptFunc func(modelID string) bool
+
+// WarmupFunc runs an optional post-health warmup call before the model becomes
+// Active and serves traffic.
+type WarmupFunc func(ctx context.Context, endpoint string) error
+
 // ModelOptions configures one managed model.
 type ModelOptions struct {
 	Driver            driver.EngineDriver
@@ -75,6 +83,7 @@ type ModelOptions struct {
 	GPU               string
 	MaxQueueDepth     int
 	CancelOrphanWakes *bool
+	Warmup            WarmupFunc
 }
 
 // ManagerOptions configures a Manager.
@@ -93,6 +102,7 @@ type Manager struct {
 	admitter        Admitter
 	restingSelector RestingTargetSelector
 	onStateChange   StateChangeHook
+	idleExempt      IdleExemptFunc
 	metrics         *obs.Metrics
 	logger          *slog.Logger
 	seq             atomic.Uint64
@@ -157,6 +167,24 @@ func (m *Manager) SetOnStateChange(fn StateChangeHook) {
 	m.mu.Lock()
 	m.onStateChange = fn
 	m.mu.Unlock()
+}
+
+// SetIdleExempt installs a predicate that exempts models from idle-TTL
+// sweeping (for example, the active option of a keep_warm mode).
+func (m *Manager) SetIdleExempt(fn IdleExemptFunc) {
+	m.mu.Lock()
+	m.idleExempt = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) isIdleExempt(modelID string) bool {
+	m.mu.RLock()
+	fn := m.idleExempt
+	m.mu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	return fn(modelID)
 }
 
 func (m *Manager) notifyStateChange(modelID string, from, to driver.State) {
@@ -374,6 +402,9 @@ func (m *Manager) SweepIdle(ctx context.Context, now time.Time) {
 		if snap.Pinned || snap.InFlight > 0 || snap.Transition != "" || snap.Queued > 0 {
 			continue
 		}
+		if m.isIdleExempt(snap.ID) {
+			continue
+		}
 		model, err := m.get(snap.ID)
 		if err != nil {
 			continue
@@ -447,6 +478,7 @@ type Model struct {
 	resolvedGPU       string
 	maxQueueDepth     int
 	cancelOrphanWakes bool
+	warmup            WarmupFunc
 	metrics           *obs.Metrics
 	logger            *slog.Logger
 
@@ -549,6 +581,7 @@ func newModel(mgr *Manager, opts ModelOptions) *Model {
 		gpu:               opts.GPU,
 		maxQueueDepth:     opts.MaxQueueDepth,
 		cancelOrphanWakes: cancelOrphan,
+		warmup:            opts.Warmup,
 		metrics:           mgr.metrics,
 		logger:            mgr.logger,
 		state:             state,
@@ -843,6 +876,12 @@ func (m *Model) runWake(op *transition, parent context.Context) {
 	m.mu.Unlock()
 
 	endpoint, err := m.driver.Acquire(ctx)
+	if err == nil && m.warmup != nil {
+		if werr := m.warmup(parent, endpoint); werr != nil {
+			m.logger.Warn("model warmup failed; proceeding to active",
+				"model", m.id, "endpoint", endpoint, "error", werr)
+		}
+	}
 	m.metrics.ObserveSwap(m.id, "wake", time.Since(start).Seconds())
 
 	m.mu.Lock()

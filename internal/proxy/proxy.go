@@ -38,7 +38,9 @@ type Options struct {
 	ModelGPU              map[string]string // canonical model id -> configured GPU spec
 	ModelPinned           map[string]bool
 	ModelAPIKey           map[string]string // canonical model id -> backend bearer token
+	ModelDefaultParams    map[string]map[string]any
 	Modes                 []ModeDef
+	ModeStateFile         string
 	SafetyMarginMB        int64
 	MaxJSONBodyBytes      int64
 	MaxMultipartBodyBytes int64
@@ -63,6 +65,7 @@ type Proxy struct {
 	modelGPU         map[string]string
 	modelPinned      map[string]bool
 	modelAPIKey      map[string]string
+	modelDefaults    map[string]map[string]any
 	safetyMarginMB   int64
 	maxJSONBody      int64
 	maxMultipartBody int64
@@ -80,6 +83,8 @@ type Proxy struct {
 
 	modes           map[string]*modeEntry
 	modeIdentifiers map[string]string
+	modelToMode     map[string]string
+	modeStateFile   string
 	modeMu          sync.RWMutex
 	modeOpMu        sync.Mutex
 }
@@ -128,6 +133,7 @@ func New(opts Options) *Proxy {
 		modelGPU:         opts.ModelGPU,
 		modelPinned:      opts.ModelPinned,
 		modelAPIKey:      opts.ModelAPIKey,
+		modelDefaults:    opts.ModelDefaultParams,
 		safetyMarginMB:   opts.SafetyMarginMB,
 		maxJSONBody:      maxJSON,
 		maxMultipartBody: maxMultipart,
@@ -139,6 +145,8 @@ func New(opts Options) *Proxy {
 		remoteLeases:     make(map[string]remoteLeaseRef),
 		modes:            make(map[string]*modeEntry),
 		modeIdentifiers:  make(map[string]string),
+		modelToMode:      make(map[string]string),
+		modeStateFile:    opts.ModeStateFile,
 	}
 	p.initModes(opts.Modes)
 	return p
@@ -200,7 +208,10 @@ func (p *Proxy) canonicalModel(requested string) string {
 	}
 	p.modeMu.RLock()
 	if me := p.modeByIdentifierLocked(requested); me != nil {
-		model := me.options[me.activeOption]
+		model := ""
+		if me.activeOption != modeOptionOff {
+			model = me.options[me.activeOption]
+		}
 		p.modeMu.RUnlock()
 		return model
 	}
@@ -451,14 +462,19 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	canonical := p.canonicalModel(model)
+	canonical, merr := p.resolveRequestModel(model)
+	if merr != nil {
+		writeModeAccessError(w, merr)
+		return
+	}
 	metricModel = canonical
 	targetModel := canonical
 	if upstream := p.modelUpstream[canonical]; upstream != "" {
 		targetModel = upstream
 	}
-	if targetModel != model {
-		if isMultipart {
+	defaults := p.modelDefaults[canonical]
+	if isMultipart {
+		if targetModel != model {
 			newCleanup, rerr := RewriteMultipartModel(r, targetModel)
 			if rerr != nil {
 				writeJSONError(w, http.StatusBadRequest, "rewrite multipart model: "+rerr.Error(), "invalid_request_error")
@@ -466,11 +482,15 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 			}
 			cleanup()
 			cleanup = newCleanup
-		} else {
-			if rerr := RewriteJSONModel(r, targetModel); rerr != nil {
-				writeJSONError(w, http.StatusBadRequest, "rewrite JSON model: "+rerr.Error(), "invalid_request_error")
-				return
-			}
+		}
+	} else if targetModel != model || len(defaults) > 0 {
+		rewriteModel := ""
+		if targetModel != model {
+			rewriteModel = targetModel
+		}
+		if rerr := RewriteJSONRequest(r, rewriteModel, defaults); rerr != nil {
+			writeJSONError(w, http.StatusBadRequest, "rewrite JSON request: "+rerr.Error(), "invalid_request_error")
+			return
 		}
 	}
 
@@ -748,7 +768,11 @@ func (p *Proxy) forwardAdminModelAction(w http.ResponseWriter, r *http.Request, 
 
 func (p *Proxy) handleModelWake(w http.ResponseWriter, r *http.Request) {
 	requested := r.PathValue("id")
-	canonical := p.canonicalModel(requested)
+	canonical, merr := p.resolveRequestModel(requested)
+	if merr != nil {
+		writeModeAccessError(w, merr)
+		return
+	}
 	if p.manager.HasModel(canonical) {
 		if err := p.manager.Wake(r.Context(), canonical, manager.PriorityInteractive); err != nil {
 			p.writeModelControlError(w, err)

@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -76,6 +77,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 	gpus := make(map[string]string, len(cfg.Models))
 	pins := make(map[string]bool, len(cfg.Models))
 	apiKeys := make(map[string]string)
+	defaultParams := make(map[string]map[string]any)
 	for _, mc := range cfg.Models {
 		selectors[mc.Name] = cloneMap(mc.NodeSelector)
 		vrms[mc.Name] = mc.VramMB
@@ -85,6 +87,9 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 			if key := readTokenEnv(mc.APIKeyEnv); key != "" {
 				apiKeys[mc.Name] = key
 			}
+		}
+		if len(mc.DefaultParams) > 0 {
+			defaultParams[mc.Name] = cloneAnyMap(mc.DefaultParams)
 		}
 		for _, alias := range mc.Aliases {
 			alias = strings.TrimSpace(alias)
@@ -116,6 +121,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 			GPU:               mc.GPU,
 			MaxQueueDepth:     cfg.Scheduler.MaxQueueDepth,
 			CancelOrphanWakes: &cancelOrphan,
+			Warmup:            buildWarmupFunc(mc, apiKeys[mc.Name]),
 		})
 	}
 	var err error
@@ -164,10 +170,12 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 			alias = name
 		}
 		modeDefs = append(modeDefs, proxy.ModeDef{
-			Name:    name,
-			Alias:   alias,
-			Default: mc.Default,
-			Options: cloneMap(mc.Options),
+			Name:     name,
+			Alias:    alias,
+			Default:  mc.Default,
+			Options:  cloneMap(mc.Options),
+			KeepWarm: mc.KeepWarmEnabled(),
+			AutoWake: mc.AutoWakeEnabled(),
 		})
 	}
 
@@ -185,7 +193,9 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		ModelGPU:              gpus,
 		ModelPinned:           pins,
 		ModelAPIKey:           apiKeys,
+		ModelDefaultParams:    defaultParams,
 		Modes:                 modeDefs,
+		ModeStateFile:         cfg.Scheduler.ModeStateFile,
 		SafetyMarginMB:        cfg.Scheduler.SafetyMarginMB,
 		MaxJSONBodyBytes:      cfg.Server.MaxJSONBodyMB << 20,
 		MaxMultipartBodyBytes: cfg.Server.MaxMultipartBodyMB << 20,
@@ -197,6 +207,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		},
 		MetricsPath: cfg.Observability.MetricsPath,
 	})
+	mgr.SetIdleExempt(p.IsModelIdleExempt)
 	_ = ctx
 
 	metrics.SetSnapshotSource(func() obs.SnapshotSources {
@@ -263,6 +274,7 @@ func (a *App) Start(ctx context.Context) {
 	go a.Registry.RunPruner(ctx, a.Config.Cluster.HeartbeatInterval.Duration(), func(ids []string) {
 		a.Logger.Info("pruned stale nodes", "nodes", ids)
 	})
+	go a.Proxy.AutoWakeModes(ctx)
 }
 
 // Close releases drivers and background resources.
@@ -358,6 +370,11 @@ func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(
 			}
 			gpuEnvValue = g
 		}
+		var requests, limits map[string]string
+		if kp.Resources != nil {
+			requests = cloneMap(kp.Resources.Requests)
+			limits = cloneMap(kp.Resources.Limits)
+		}
 		return driver.NewK8sPodDriver(driver.K8sPodOptions{
 			ID:                mc.Name,
 			Namespace:         kp.Namespace,
@@ -373,6 +390,9 @@ func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(
 			Kubeconfig:        kp.Kubeconfig,
 			Labels:            kp.Labels,
 			VolumeMounts:      mounts,
+			Requests:          requests,
+			Limits:            limits,
+			AdoptRunning:      kp.AdoptRunningEnabled(),
 			GPUEnvVar:         kp.GPUEnvVar,
 			GPUEnvValue:       gpuEnvValue,
 			VRAMRequiredMB:    mc.VramMB,
@@ -407,4 +427,55 @@ func cloneMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func cloneAnyMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func buildWarmupFunc(mc config.ModelConfig, apiKey string) manager.WarmupFunc {
+	if mc.Warmup == nil {
+		return nil
+	}
+	method := strings.ToUpper(strings.TrimSpace(mc.Warmup.Method))
+	path := mc.Warmup.Path
+	body := mc.Warmup.Body
+	timeout := mc.Warmup.Timeout.Duration()
+	return func(parent context.Context, endpoint string) error {
+		ctx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		target := strings.TrimRight(endpoint, "/") + path
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, target, reader)
+		if err != nil {
+			return err
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		client := &http.Client{Timeout: timeout}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("warmup %s %s returned HTTP %d", method, path, resp.StatusCode)
+		}
+		return nil
+	}
 }

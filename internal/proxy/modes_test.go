@@ -3,8 +3,12 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -180,4 +184,180 @@ func TestProxyModeSwitchAndAliasRouting(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown mode status = %d, want 404", resp.StatusCode)
 	}
+}
+
+func TestProxyModeGuardsOffKeepWarmStateFileAndDefaults(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "modes.json")
+
+	// Capture outgoing JSON bodies to verify default_params injection.
+	var lastBody atomic.Value
+	var warmups atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warmup" {
+			warmups.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		lastBody.Store(string(b))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","model":"custom"}`))
+	}))
+	defer backend.Close()
+
+	// Use slow wake on glimmer to verify the switching gate blocks concurrent requests with 503.
+	qwen := newMockDriver(t, "qwen-model", driver.MockOptions{})
+	glimmer := newMockDriver(t, "glimmer-model", driver.MockOptions{WakeDelay: 180 * time.Millisecond})
+
+	mgr, err := manager.NewManager(manager.ManagerOptions{
+		Models: []manager.ModelOptions{
+			{
+				Driver:         qwen,
+				IdleTTL:        20 * time.Millisecond,
+				StartupTimeout: 2 * time.Second,
+				Warmup: func(ctx context.Context, _ string) error {
+					req, _ := http.NewRequestWithContext(ctx, http.MethodPost, backend.URL+"/warmup", nil)
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						return err
+					}
+					resp.Body.Close()
+					return nil
+				},
+			},
+			{Driver: glimmer, IdleTTL: 20 * time.Millisecond, StartupTimeout: 2 * time.Second},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close(context.Background()) })
+
+	p := New(Options{
+		Manager:       mgr,
+		ModeStateFile: stateFile,
+		ModelDefaultParams: map[string]map[string]any{
+			"qwen-model":    {"temperature": 0.7, "top_p": 0.8},
+			"glimmer-model": {"temperature": 1.0, "reasoning_effort": "low"},
+		},
+		Modes: []ModeDef{{
+			Name:     "a4500",
+			Alias:    "local-a4500",
+			Default:  "qwen",
+			KeepWarm: true,
+			Options:  map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+		}},
+	})
+	mgr.SetIdleExempt(p.IsModelIdleExempt)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	// 1. Direct request to inactive mode option is rejected with 409 Conflict (no thrash).
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"glimmer-model","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("direct inactive model status = %d, want 409", resp.StatusCode)
+	}
+
+	// 2. Active request wakes qwen, runs warmup once, and stays warm across SweepIdle.
+	resp, err = http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"local-a4500","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("active mode chat status = %d, want 200", resp.StatusCode)
+	}
+	if warmups.Load() != 1 {
+		t.Fatalf("warmups = %d, want 1", warmups.Load())
+	}
+	// SweepIdle well past IdleTTL must keep active keep_warm model loaded.
+	mgr.SweepIdle(context.Background(), time.Now().Add(10*time.Minute))
+	if snap, _ := mgr.ModelSnapshot("qwen-model"); snap.State != driver.StateActive {
+		t.Fatalf("keep_warm active model evicted by SweepIdle: %s", snap.State)
+	}
+
+	// 3. Switching gate returns fast 503 + Retry-After while switch is in flight.
+	switchDone := make(chan int, 1)
+	go func() {
+		r, err := http.Post(srv.URL+"/api/v1/modes/a4500", "application/json", strings.NewReader(`{"option":"glimmer"}`))
+		if err != nil {
+			switchDone <- 0
+			return
+		}
+		r.Body.Close()
+		switchDone <- r.StatusCode
+	}()
+	time.Sleep(40 * time.Millisecond)
+	resp, err = http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"local-a4500","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("during switch status=%d retry-after=%q, want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if code := <-switchDone; code != http.StatusOK {
+		t.Fatalf("switch status = %d, want 200", code)
+	}
+
+	// 4. Verify ModeStateFile persisted "glimmer" across a fresh Proxy instance.
+	p2 := New(Options{
+		Manager:       mgr,
+		ModeStateFile: stateFile,
+		Modes: []ModeDef{{
+			Name: "a4500", Alias: "local-a4500", Default: "qwen", KeepWarm: true,
+			Options: map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+		}},
+	})
+	snap2, ok := p2.lookupMode("a4500")
+	if !ok || snap2.activeOption != "glimmer" {
+		t.Fatalf("restored mode from state file = %+v, want glimmer", snap2)
+	}
+
+	// 5. Turning mode off unloads glimmer and rejects requests with 503 Retry-After.
+	resp, err = http.Post(srv.URL+"/api/v1/modes/a4500", "application/json", strings.NewReader(`{"option":"off"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offSt modeStatus
+	_ = json.NewDecoder(resp.Body).Decode(&offSt)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || offSt.ActiveOption != "off" || offSt.ActiveModel != "" {
+		t.Fatalf("off mode status=%d body=%+v", resp.StatusCode, offSt)
+	}
+	if snap, _ := mgr.ModelSnapshot("glimmer-model"); snap.State != driver.StateUnloaded {
+		t.Fatalf("glimmer state after off = %s, want Unloaded", snap.State)
+	}
+	resp, err = http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"local-a4500","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("request while off status=%d retry-after=%q, want 503", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+
+	// 6. Verify default_params injection does not overwrite caller-supplied fields.
+	req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"local-a4500","temperature":0.2,"messages":[]}`))
+	if err := RewriteJSONRequest(req, "glimmer-model", map[string]any{"temperature": 1.0, "reasoning_effort": "low"}); err != nil {
+		t.Fatalf("RewriteJSONRequest: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(req.Body)
+	var parsed map[string]any
+	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed["model"] != "glimmer-model" || parsed["temperature"] != 0.2 || parsed["reasoning_effort"] != "low" {
+		t.Fatalf("rewritten body = %+v", parsed)
+	}
+	_ = lastBody
 }

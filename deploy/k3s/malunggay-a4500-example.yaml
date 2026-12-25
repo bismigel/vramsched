@@ -1,0 +1,397 @@
+# Reference standalone k3s manifest for a single-node GPU cluster (e.g. malunggay-ai)
+# running vramsched in-cluster to manage mutually exclusive A4500 models via k8s_pod.
+#
+# Adapt image digests, PVC names, Secret references, TLS cert, and NetworkPolicy
+# namespace selectors before applying through GitOps (e.g. bakuran-gitops).
+#
+# Prerequisites on the cluster:
+#   1. Replace any ArgoCD-managed static Deployment that holds GPU 0 (e.g. llm-qwen4)
+#      so vramsched owns the GPU 0 pod lifecycle exclusively.
+#   2. Create Secret `vramsched-auth` in `inference` with key `VRAMSCHED_ADMIN_TOKEN`.
+#   3. Containerize Glimmer (`basalt`) into an image with the Nix/CUDA runtime and
+#      replace `ghcr.io/bismigel/basalt-ampere:latest` below.
+#   4. Update LiteLLM `local-a4500` (and `local-pool` .85 member) to point at
+#      `http://vramsched.inference.svc.cluster.local:8080/v1`, model `openai/local-a4500`,
+#      timeout `300`, and drop Qwen-only sampling/thinking overrides from LiteLLM (they
+#      live in `default_params` per model below).
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vramsched
+  namespace: inference
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vramsched-pods
+  namespace: inference
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vramsched-pods
+  namespace: inference
+subjects:
+  - kind: ServiceAccount
+    name: vramsched
+    namespace: inference
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vramsched-pods
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vramsched-config
+  namespace: inference
+data:
+  config.yaml: |
+    server:
+      listen_addr: ":8080"
+      read_header_timeout: 10s
+      shutdown_timeout: 20s
+      max_json_body_mb: 32
+      max_multipart_body_mb: 256
+      auth:
+        admin_token_env: VRAMSCHED_ADMIN_TOKEN
+    observability:
+      service_name: vramsched
+      metrics_path: /metrics
+    telemetry:
+      # In-cluster baseline pod cannot mount host nvidia-smi; mode exclusivity
+      # and k8s_pod nvidia.com/gpu: 1 handle GPU 0 ownership cleanly.
+      gpu: none
+      meminfo_path: /proc/meminfo
+      require_telemetry: false
+    scheduler:
+      sweep_interval: 30s
+      safety_margin_mb: 512
+      ram_buffer_mb: 1024
+      # Persist the selected mode across pod restarts (mount a small PVC for
+      # persistence across node reboots, or emptyDir for container restarts).
+      mode_state_file: /var/lib/vramsched/modes.json
+    cluster:
+      enabled: false
+      central_only: false
+    models:
+      - name: qwen4-35b-a3b
+        engine: k8s_pod
+        gpu: "0"
+        vram_mb: 18700
+        host_ram_mb: 13312
+        idle_ttl: 30m
+        startup_timeout: 5m
+        shutdown_timeout: 20s
+        health_path: /health
+        default_params:
+          temperature: 0.7
+          top_p: 0.8
+          chat_template_kwargs:
+            enable_thinking: false
+        warmup:
+          path: /completion
+          method: POST
+          timeout: 2m
+          body: '{"prompt":"warm up","n_predict":16,"temperature":0}'
+        k8s_pod:
+          namespace: inference
+          pod_name_prefix: vramsched-qwen4
+          image: ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:aeea46f3c9140f5d63c15a17a3386499980b60ad993b683a562a48417b037085
+          runtime_class: nvidia
+          container_port: 8000
+          adopt_running: true
+          command: ["/app/llama-server"]
+          args:
+            - "-m"
+            - "/models/gguf-qwen4-35b-a3b-iq3xxs/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+            - "-c"
+            - "253952"
+            - "-ngl"
+            - "99"
+            - "-np"
+            - "2"
+            - "-t"
+            - "8"
+            - "-fa"
+            - "on"
+            - "--temp"
+            - "0.7"
+            - "--top-p"
+            - "0.8"
+            - "--min-p"
+            - "0"
+            - "-ctk"
+            - "q4_0"
+            - "-ctv"
+            - "q4_0"
+            - "-b"
+            - "2048"
+            - "-ub"
+            - "512"
+            - "-ot"
+            - "per_layer_token_embd=CPU"
+            - "--jinja"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8000"
+            - "-a"
+            - "qwen4-35b-a3b"
+          env:
+            NVIDIA_VISIBLE_DEVICES: "0"
+            NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 13Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "2"
+              memory: 18Gi
+              nvidia.com/gpu: "1"
+          volume_mounts:
+            - name: models
+              pvc_name: models
+              mount_path: /models
+              read_only: true
+
+      - name: Muse-Glimmer-1.5-30B
+        engine: k8s_pod
+        gpu: "0"
+        vram_mb: 18500
+        host_ram_mb: 4096
+        idle_ttl: 30m
+        startup_timeout: 5m
+        shutdown_timeout: 20s
+        health_path: /health
+        default_params:
+          temperature: 1.0
+          top_p: 0.95
+          reasoning_effort: low
+        k8s_pod:
+          namespace: inference
+          pod_name_prefix: vramsched-glimmer
+          image: ghcr.io/bismigel/basalt-ampere:latest
+          runtime_class: nvidia
+          container_port: 8000
+          adopt_running: true
+          args:
+            - "serve"
+            - "/models/basalt/Muse-Glimmer-1.5-30B-INT4-Q4_K-native.basalt"
+            - "--alias"
+            - "Muse-Glimmer-1.5-30B"
+            - "--gpu"
+            - "0"
+            - "--kv"
+            - "int8"
+            - "--max-context"
+            - "131072"
+            - "--max-running"
+            - "2"
+            - "--spec"
+            - "16"
+            - "--vram-reserve-mib"
+            - "300"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8000"
+          env:
+            NVIDIA_VISIBLE_DEVICES: "0"
+            NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "4"
+              memory: 8Gi
+              nvidia.com/gpu: "1"
+          volume_mounts:
+            - name: models
+              pvc_name: models
+              mount_path: /models
+              read_only: true
+
+    modes:
+      a4500:
+        alias: local-a4500
+        default: qwen
+        keep_warm: true
+        auto_wake: true
+        options:
+          qwen: qwen4-35b-a3b
+          glimmer: Muse-Glimmer-1.5-30B
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vramsched
+  namespace: inference
+  labels:
+    app: vramsched
+    app.kubernetes.io/name: vramsched
+    app.kubernetes.io/component: scheduler
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vramsched
+  template:
+    metadata:
+      labels:
+        app: vramsched
+        app.kubernetes.io/name: vramsched
+        app.kubernetes.io/component: scheduler
+    spec:
+      serviceAccountName: vramsched
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      containers:
+        - name: scheduler
+          image: ghcr.io/bismigel/vramsched:latest
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "--config", "/etc/vramsched/config.yaml"]
+          envFrom:
+            - secretRef:
+                name: vramsched-auth
+                optional: true
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vramsched
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/vramsched
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: vramsched-config
+        - name: state
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vramsched
+  namespace: inference
+  labels:
+    app: vramsched
+spec:
+  type: ClusterIP
+  selector:
+    app: vramsched
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Allow LiteLLM (in ai-gateway) and ingress-nginx (for vramsched.lan admin API) to reach vramsched.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-to-vramsched
+  namespace: inference
+spec:
+  podSelector:
+    matchLabels:
+      app: vramsched
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-gateway
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Allow vramsched to reach the managed engine pods it creates.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-vramsched-to-managed-pods
+  namespace: inference
+spec:
+  podSelector:
+    matchLabels:
+      vramsched.bismigel.dev/managed: "true"
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: vramsched
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+# Optional: expose admin/mode API on https://vramsched.lan (protected by VRAMSCHED_ADMIN_TOKEN)
+# so pi on the host needs no kubectl port-forward.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vramsched
+  namespace: inference
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "420"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "420"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [vramsched.lan]
+      secretName: llm-tls
+  rules:
+    - host: vramsched.lan
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vramsched
+                port:
+                  number: 8080

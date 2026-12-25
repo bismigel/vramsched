@@ -451,7 +451,7 @@ func runMode(args []string) error {
 		body = []byte(fmt.Sprintf(`{"option":%q}`, pos[1]))
 		timeout = 5 * time.Minute
 	default:
-		return &exitError{code: 2, err: errors.New("usage: vramsched mode [flags] list | status <mode> | set <mode> <option>")}
+		return &exitError{code: 2, err: errors.New("usage: vramsched mode [flags] list | status <mode> | set <mode> <option|off>")}
 	}
 
 	req, err := http.NewRequest(method, base+path, bytes.NewReader(body))

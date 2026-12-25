@@ -369,17 +369,19 @@ func TestK8sPodDriverResourcesAndAdoptRunning(t *testing.T) {
 	defer k8sSrv.Close()
 
 	d, err := NewK8sPodDriver(K8sPodOptions{
-		ID:            "adopt",
-		Namespace:     "default",
-		PodName:       "vramsched-adopt",
-		Image:         "llama-server:latest",
-		ContainerPort: 8000,
-		Requests:      map[string]string{"cpu": "2", "memory": "13Gi", "nvidia.com/gpu": "1"},
-		Limits:        map[string]string{"memory": "18Gi", "nvidia.com/gpu": "1"},
-		AdoptRunning:  true,
-		APIServerURL:  k8sSrv.URL,
-		APIClient:     k8sSrv.Client(),
-		HealthClient:  healthSrv.Client(),
+		ID:              "adopt",
+		Namespace:       "default",
+		PodName:         "vramsched-adopt",
+		Image:           "llama-server:latest",
+		ImagePullPolicy: "IfNotPresent",
+		ContainerPort:   8000,
+		VolumeMounts:    []K8sVolumeMount{{Name: "data", EmptyDir: true, MountPath: "/data"}},
+		Requests:        map[string]string{"cpu": "2", "memory": "13Gi", "nvidia.com/gpu": "1"},
+		Limits:          map[string]string{"memory": "18Gi", "nvidia.com/gpu": "1"},
+		AdoptRunning:    true,
+		APIServerURL:    k8sSrv.URL,
+		APIClient:       k8sSrv.Client(),
+		HealthClient:    healthSrv.Client(),
 		EndpointBuilder: func(podIP string, port int) string {
 			return healthSrv.URL
 		},
@@ -388,9 +390,17 @@ func TestK8sPodDriverResourcesAndAdoptRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify manifest emits resources.requests and resources.limits.
+	// Verify manifest emits resources.requests, resources.limits, imagePullPolicy, and emptyDir.
 	manifest := d.buildPodManifest()
-	containers := manifest["spec"].(map[string]any)["containers"].([]map[string]any)
+	spec := manifest["spec"].(map[string]any)
+	containers := spec["containers"].([]map[string]any)
+	if containers[0]["imagePullPolicy"] != "IfNotPresent" {
+		t.Fatalf("imagePullPolicy = %v", containers[0]["imagePullPolicy"])
+	}
+	vols := spec["volumes"].([]map[string]any)
+	if len(vols) != 1 || vols[0]["emptyDir"] == nil {
+		t.Fatalf("expected emptyDir volume, got %+v", vols)
+	}
 	res, ok := containers[0]["resources"].(map[string]any)
 	if !ok {
 		t.Fatalf("missing resources block in pod manifest: %+v", containers[0])

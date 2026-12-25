@@ -188,6 +188,7 @@ type K8sVolumeMount struct {
 	Name      string `yaml:"name"`
 	PVCName   string `yaml:"pvc_name"`
 	HostPath  string `yaml:"host_path"`
+	EmptyDir  bool   `yaml:"empty_dir"`
 	MountPath string `yaml:"mount_path"`
 	ReadOnly  bool   `yaml:"read_only"`
 }
@@ -201,23 +202,24 @@ type K8sPodResources struct {
 
 // K8sPodConfig configures the native Kubernetes Pod engine driver.
 type K8sPodConfig struct {
-	Namespace      string            `yaml:"namespace"`
-	PodNamePrefix  string            `yaml:"pod_name_prefix"`
-	Image          string            `yaml:"image"`
-	Command        []string          `yaml:"command"`
-	Args           []string          `yaml:"args"`
-	Env            map[string]string `yaml:"env"`
-	ContainerPort  int               `yaml:"container_port"`
-	RuntimeClass   string            `yaml:"runtime_class"`
-	NodeName       string            `yaml:"node_name"`
-	ServiceAccount string            `yaml:"service_account"`
-	Kubeconfig     string            `yaml:"kubeconfig"`
-	Labels         map[string]string `yaml:"labels"`
-	VolumeMounts   []K8sVolumeMount  `yaml:"volume_mounts"`
-	Resources      *K8sPodResources  `yaml:"resources"`
-	AdoptRunning   *bool             `yaml:"adopt_running"`
-	GPUEnvVar      string            `yaml:"gpu_env_var"`
-	GPUEnvValue    string            `yaml:"gpu_env_value"`
+	Namespace       string            `yaml:"namespace"`
+	PodNamePrefix   string            `yaml:"pod_name_prefix"`
+	Image           string            `yaml:"image"`
+	ImagePullPolicy string            `yaml:"image_pull_policy"`
+	Command         []string          `yaml:"command"`
+	Args            []string          `yaml:"args"`
+	Env             map[string]string `yaml:"env"`
+	ContainerPort   int               `yaml:"container_port"`
+	RuntimeClass    string            `yaml:"runtime_class"`
+	NodeName        string            `yaml:"node_name"`
+	ServiceAccount  string            `yaml:"service_account"`
+	Kubeconfig      string            `yaml:"kubeconfig"`
+	Labels          map[string]string `yaml:"labels"`
+	VolumeMounts    []K8sVolumeMount  `yaml:"volume_mounts"`
+	Resources       *K8sPodResources  `yaml:"resources"`
+	AdoptRunning    *bool             `yaml:"adopt_running"`
+	GPUEnvVar       string            `yaml:"gpu_env_var"`
+	GPUEnvValue     string            `yaml:"gpu_env_value"`
 }
 
 // AdoptRunningEnabled reports whether the k8s_pod driver should adopt an
@@ -923,6 +925,11 @@ func (m *ModelConfig) validate(label string) error {
 		if strings.TrimSpace(m.K8sPod.Image) == "" {
 			return fmt.Errorf("%s: k8s_pod.image is required", label)
 		}
+		switch m.K8sPod.ImagePullPolicy {
+		case "", "Always", "IfNotPresent", "Never":
+		default:
+			return fmt.Errorf("%s: k8s_pod.image_pull_policy %q must be Always, IfNotPresent, or Never", label, m.K8sPod.ImagePullPolicy)
+		}
 		if m.K8sPod.ContainerPort < 1 || m.K8sPod.ContainerPort > 65535 {
 			return fmt.Errorf("%s: k8s_pod.container_port must be between 1 and 65535", label)
 		}
@@ -934,10 +941,18 @@ func (m *ModelConfig) validate(label string) error {
 			if !strings.HasPrefix(vm.MountPath, "/") {
 				return fmt.Errorf("%s: mount_path must start with /", vlabel)
 			}
-			hasPVC := strings.TrimSpace(vm.PVCName) != ""
-			hasHost := strings.TrimSpace(vm.HostPath) != ""
-			if hasPVC == hasHost {
-				return fmt.Errorf("%s: exactly one of pvc_name or host_path is required", vlabel)
+			sources := 0
+			if strings.TrimSpace(vm.PVCName) != "" {
+				sources++
+			}
+			if strings.TrimSpace(vm.HostPath) != "" {
+				sources++
+			}
+			if vm.EmptyDir {
+				sources++
+			}
+			if sources != 1 {
+				return fmt.Errorf("%s: exactly one of pvc_name, host_path, or empty_dir is required", vlabel)
 			}
 		}
 		if m.K8sPod.Resources != nil {

@@ -26,6 +26,7 @@ type K8sVolumeMount struct {
 	Name      string
 	PVCName   string
 	HostPath  string
+	EmptyDir  bool
 	MountPath string
 	ReadOnly  bool
 }
@@ -36,6 +37,7 @@ type K8sPodOptions struct {
 	Namespace         string
 	PodName           string
 	Image             string
+	ImagePullPolicy   string
 	Command           []string
 	Args              []string
 	Env               map[string]string
@@ -72,6 +74,7 @@ type K8sPodDriver struct {
 	namespace         string
 	podName           string
 	image             string
+	imagePullPolicy   string
 	command           []string
 	args              []string
 	env               map[string]string
@@ -157,10 +160,18 @@ func NewK8sPodDriver(opts K8sPodOptions) (*K8sPodDriver, error) {
 		if strings.TrimSpace(vm.Name) == "" || !strings.HasPrefix(vm.MountPath, "/") {
 			return nil, errors.New("k8s_pod driver: invalid volume mount")
 		}
-		hasPVC := strings.TrimSpace(vm.PVCName) != ""
-		hasHost := strings.TrimSpace(vm.HostPath) != ""
-		if hasPVC == hasHost {
-			return nil, errors.New("k8s_pod driver: volume mount requires exactly one of pvc or hostPath")
+		sources := 0
+		if strings.TrimSpace(vm.PVCName) != "" {
+			sources++
+		}
+		if strings.TrimSpace(vm.HostPath) != "" {
+			sources++
+		}
+		if vm.EmptyDir {
+			sources++
+		}
+		if sources != 1 {
+			return nil, errors.New("k8s_pod driver: volume mount requires exactly one of pvc, hostPath, or emptyDir")
 		}
 	}
 
@@ -197,6 +208,7 @@ func NewK8sPodDriver(opts K8sPodOptions) (*K8sPodDriver, error) {
 		namespace:         opts.Namespace,
 		podName:           opts.PodName,
 		image:             opts.Image,
+		imagePullPolicy:   opts.ImagePullPolicy,
 		command:           append([]string(nil), opts.Command...),
 		args:              append([]string(nil), opts.Args...),
 		env:               cloneStringMap(opts.Env),
@@ -478,9 +490,12 @@ func (d *K8sPodDriver) buildPodManifest() map[string]any {
 			"readOnly":  vm.ReadOnly,
 		})
 		vol := map[string]any{"name": vm.Name}
-		if vm.PVCName != "" {
+		switch {
+		case vm.PVCName != "":
 			vol["persistentVolumeClaim"] = map[string]any{"claimName": vm.PVCName}
-		} else {
+		case vm.EmptyDir:
+			vol["emptyDir"] = map[string]any{}
+		default:
 			vol["hostPath"] = map[string]any{"path": vm.HostPath}
 		}
 		volumes = append(volumes, vol)
@@ -490,6 +505,9 @@ func (d *K8sPodDriver) buildPodManifest() map[string]any {
 		"name":  "engine",
 		"image": d.image,
 		"ports": []map[string]any{{"containerPort": d.containerPort}},
+	}
+	if d.imagePullPolicy != "" {
+		container["imagePullPolicy"] = d.imagePullPolicy
 	}
 	if len(d.command) > 0 {
 		container["command"] = append([]string(nil), d.command...)

@@ -165,7 +165,7 @@ data:
         engine: k8s_pod
         gpu: "0"
         vram_mb: 18500
-        host_ram_mb: 4096
+        host_ram_mb: 8192
         idle_ttl: 30m
         startup_timeout: 5m
         shutdown_timeout: 20s
@@ -177,15 +177,21 @@ data:
         k8s_pod:
           namespace: inference
           pod_name_prefix: vramsched-glimmer
-          image: ghcr.io/bismigel/basalt-ampere:latest
+          image: ghcr.io/bismigel/basalt-ampere:glimmer-20261225
+          image_pull_policy: IfNotPresent
           runtime_class: nvidia
           container_port: 8000
           adopt_running: true
+          command: ["/opt/basalt/bin/basalt"]
           args:
             - "serve"
             - "/models/basalt/Muse-Glimmer-1.5-30B-INT4-Q4_K-native.basalt"
             - "--alias"
             - "Muse-Glimmer-1.5-30B"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8000"
             - "--gpu"
             - "0"
             - "--kv"
@@ -198,27 +204,31 @@ data:
             - "16"
             - "--vram-reserve-mib"
             - "300"
-            - "--host"
-            - "0.0.0.0"
-            - "--port"
-            - "8000"
+            - "--health-loading"
+            - "503"
           env:
             NVIDIA_VISIBLE_DEVICES: "0"
             NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
           resources:
             requests:
               cpu: "2"
-              memory: 4Gi
+              memory: 8Gi
               nvidia.com/gpu: "1"
             limits:
-              cpu: "4"
-              memory: 8Gi
+              cpu: "2"
+              memory: 16Gi
               nvidia.com/gpu: "1"
           volume_mounts:
             - name: models
               pvc_name: models
               mount_path: /models
               read_only: true
+            - name: data
+              empty_dir: true
+              mount_path: /data
+            - name: tmp
+              empty_dir: true
+              mount_path: /tmp
 
     modes:
       a4500:

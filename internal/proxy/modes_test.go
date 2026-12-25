@@ -207,7 +207,7 @@ func TestProxyModeGuardsOffKeepWarmStateFileAndDefaults(t *testing.T) {
 
 	// Use slow wake on glimmer to verify the switching gate blocks concurrent requests with 503.
 	qwen := newMockDriver(t, "qwen-model", driver.MockOptions{})
-	glimmer := newMockDriver(t, "glimmer-model", driver.MockOptions{WakeDelay: 180 * time.Millisecond})
+	glimmer := newMockDriver(t, "glimmer-model", driver.MockOptions{WakeDelay: 500 * time.Millisecond})
 
 	mgr, err := manager.NewManager(manager.ManagerOptions{
 		Models: []manager.ModelOptions{
@@ -293,7 +293,19 @@ func TestProxyModeGuardsOffKeepWarmStateFileAndDefaults(t *testing.T) {
 		r.Body.Close()
 		switchDone <- r.StatusCode
 	}()
-	time.Sleep(40 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := http.Get(srv.URL + "/api/v1/modes/a4500")
+		if err == nil {
+			var cur modeStatus
+			_ = json.NewDecoder(r.Body).Decode(&cur)
+			r.Body.Close()
+			if cur.Switching {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	resp, err = http.Post(srv.URL+"/v1/chat/completions", "application/json",
 		strings.NewReader(`{"model":"local-a4500","messages":[]}`))
 	if err != nil {

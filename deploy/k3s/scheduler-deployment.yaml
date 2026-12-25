@@ -19,8 +19,8 @@ data:
     telemetry:
       gpu: auto
       nvidia_smi_path: nvidia-smi
-      amd_gpu_sysfs_root: /host/sys/class/drm
-      meminfo_path: /host/proc/meminfo
+      amd_gpu_sysfs_root: /sys/class/drm
+      meminfo_path: /proc/meminfo
       cache_ttl: 250ms
       require_telemetry: false
     scheduler:
@@ -105,10 +105,10 @@ spec:
             periodSeconds: 15
           resources:
             requests:
-              cpu: 50m
-              memory: 64Mi
+              cpu: 10m
+              memory: 16Mi
             limits:
-              memory: 512Mi
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

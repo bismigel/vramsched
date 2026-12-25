@@ -74,11 +74,17 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 	upstreams := make(map[string]string)
 	gpus := make(map[string]string, len(cfg.Models))
 	pins := make(map[string]bool, len(cfg.Models))
+	apiKeys := make(map[string]string)
 	for _, mc := range cfg.Models {
 		selectors[mc.Name] = cloneMap(mc.NodeSelector)
 		vrms[mc.Name] = mc.VramMB
 		gpus[mc.Name] = mc.GPU
 		pins[mc.Name] = mc.Pinned
+		if mc.APIKeyEnv != "" {
+			if key := readTokenEnv(mc.APIKeyEnv); key != "" {
+				apiKeys[mc.Name] = key
+			}
+		}
 		for _, alias := range mc.Aliases {
 			alias = strings.TrimSpace(alias)
 			if alias != "" {
@@ -157,6 +163,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		ModelUpstream:         upstreams,
 		ModelGPU:              gpus,
 		ModelPinned:           pins,
+		ModelAPIKey:           apiKeys,
 		SafetyMarginMB:        cfg.Scheduler.SafetyMarginMB,
 		MaxJSONBodyBytes:      cfg.Server.MaxJSONBodyMB << 20,
 		MaxMultipartBodyBytes: cfg.Server.MaxMultipartBodyMB << 20,

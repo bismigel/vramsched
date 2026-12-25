@@ -200,6 +200,7 @@ type ModelConfig struct {
 	GPU                  string            `yaml:"gpu"`
 	Aliases              []string          `yaml:"aliases"`
 	UpstreamModel        string            `yaml:"upstream_model"`
+	APIKeyEnv            string            `yaml:"api_key_env"`
 	ReloadOnUnknownSleep *bool             `yaml:"reload_on_unknown_sleep"`
 	Mock                 MockConfig        `yaml:"mock"`
 	K8sPod               *K8sPodConfig     `yaml:"k8s_pod"`
@@ -641,6 +642,9 @@ func (m *ModelConfig) validate(label string) error {
 	}
 	if err := validateGPUSpec(m.GPU); err != nil {
 		return fmt.Errorf("%s: gpu: %w", label, err)
+	}
+	if m.APIKeyEnv != "" && !envVarNameRe.MatchString(m.APIKeyEnv) {
+		return fmt.Errorf("%s: api_key_env %q must be an environment variable name (e.g. GAMING_API_KEY)", label, m.APIKeyEnv)
 	}
 	for i, a := range m.Aliases {
 		if strings.TrimSpace(a) == "" {

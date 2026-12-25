@@ -37,6 +37,7 @@ type Options struct {
 	ModelUpstream         map[string]string // canonical model id -> upstream "model" field
 	ModelGPU              map[string]string // canonical model id -> configured GPU spec
 	ModelPinned           map[string]bool
+	ModelAPIKey           map[string]string // canonical model id -> backend bearer token
 	SafetyMarginMB        int64
 	MaxJSONBodyBytes      int64
 	MaxMultipartBodyBytes int64
@@ -60,6 +61,7 @@ type Proxy struct {
 	modelUpstream    map[string]string
 	modelGPU         map[string]string
 	modelPinned      map[string]bool
+	modelAPIKey      map[string]string
 	safetyMarginMB   int64
 	maxJSONBody      int64
 	maxMultipartBody int64
@@ -119,6 +121,7 @@ func New(opts Options) *Proxy {
 		modelUpstream:    opts.ModelUpstream,
 		modelGPU:         opts.ModelGPU,
 		modelPinned:      opts.ModelPinned,
+		modelAPIKey:      opts.ModelAPIKey,
 		safetyMarginMB:   opts.SafetyMarginMB,
 		maxJSONBody:      maxJSON,
 		maxMultipartBody: maxMultipart,
@@ -452,7 +455,7 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 		p.logger.Debug("forwarding model request",
 			"model", canonical, "requested_model", model, "priority", pri.String(), "holder", holder,
 			"endpoint", endpoint, "trace_id", obs.TraceID(r.Context()))
-		wrote, perr := p.forwardOnce(w, r, endpoint)
+		wrote, perr := p.forwardOnce(w, r, endpoint, p.modelAPIKey[canonical], true)
 		if !wrote {
 			p.writeProxyError(w, perr)
 		}
@@ -541,7 +544,7 @@ func (p *Proxy) forwardRemote(w http.ResponseWriter, r *http.Request, model stri
 			r.Body = body
 		}
 		p.incRemote(nodeIDs[i])
-		wrote, perr := p.forwardOnce(w, r, endpoints[i])
+		wrote, perr := p.forwardOnce(w, r, endpoints[i], "", false)
 		p.decRemote(nodeIDs[i])
 		if wrote {
 			return
@@ -608,7 +611,7 @@ func (t *trackingResponseWriter) Flush() {
 
 func (t *trackingResponseWriter) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
-func (p *Proxy) forwardOnce(w http.ResponseWriter, r *http.Request, endpoint string) (bool, error) {
+func (p *Proxy) forwardOnce(w http.ResponseWriter, r *http.Request, endpoint, backendKey string, localBackend bool) (bool, error) {
 	target, err := url.Parse(endpoint)
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
 		return false, errors.New("invalid backend endpoint " + endpoint)
@@ -624,6 +627,14 @@ func (p *Proxy) forwardOnce(w http.ResponseWriter, r *http.Request, endpoint str
 				req.URL.Path = basePath + req.URL.Path
 			}
 			req.Host = target.Host
+			if localBackend {
+				// Never leak a client/vramsched bearer token to an inference
+				// engine; send the configured backend key if one exists.
+				req.Header.Del("Authorization")
+				if backendKey != "" {
+					req.Header.Set("Authorization", "Bearer "+backendKey)
+				}
+			}
 			// Propagate W3C trace context to the inference engine.
 			obs.InjectContext(req.Context(), req.Header)
 		},

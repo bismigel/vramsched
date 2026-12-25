@@ -364,3 +364,17 @@ models:
 		t.Fatalf("k8s_pod defaults = %+v", cfg.Models[1].K8sPod)
 	}
 }
+
+func TestParseAPIKeyEnvValidation(t *testing.T) {
+	base := "server:\n  listen_addr: ':8080'\nmodels:\n  - name: m\n    engine: pinned\n    pinned: true\n    endpoint: http://example:8000\n"
+	cfg, err := Parse([]byte(base + "    api_key_env: GAMING_API_KEY\n"))
+	if err != nil {
+		t.Fatalf("valid api_key_env rejected: %v", err)
+	}
+	if cfg.Models[0].APIKeyEnv != "GAMING_API_KEY" {
+		t.Fatalf("api_key_env = %q", cfg.Models[0].APIKeyEnv)
+	}
+	if _, err := Parse([]byte(base + "    api_key_env: 'Bearer sk-123'\n")); err == nil || !strings.Contains(err.Error(), "environment variable name") {
+		t.Fatalf("literal api_key_env error = %v", err)
+	}
+}

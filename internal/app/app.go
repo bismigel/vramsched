@@ -1,0 +1,381 @@
+// Package app wires configuration, drivers, manager, scheduler, leases, cluster
+// registry, telemetry, observability, and the HTTP proxy into a runnable service.
+package app
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/bismigel/vramsched/internal/cluster"
+	"github.com/bismigel/vramsched/internal/config"
+	"github.com/bismigel/vramsched/internal/driver"
+	"github.com/bismigel/vramsched/internal/lease"
+	"github.com/bismigel/vramsched/internal/manager"
+	"github.com/bismigel/vramsched/internal/obs"
+	"github.com/bismigel/vramsched/internal/proxy"
+	"github.com/bismigel/vramsched/internal/scheduler"
+	"github.com/bismigel/vramsched/internal/telemetry"
+)
+
+// App is the fully wired scheduler service.
+type App struct {
+	Config        *config.Config
+	Logger        *slog.Logger
+	Manager       *manager.Manager
+	Evictor       *scheduler.Evictor
+	Sweeper       *scheduler.Sweeper
+	Leases        *lease.Manager
+	Registry      *cluster.Registry
+	Collector     telemetry.Collector
+	AutoCollector *telemetry.AutoCollector
+	Metrics       *obs.Metrics
+	Proxy         *proxy.Proxy
+	Handler       http.Handler
+}
+
+// Build constructs the application from cfg. If models is nil, cfg.Models is
+// used; node agents may pass a node-filtered subset.
+func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models []config.ModelConfig) (*App, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if models == nil {
+		if cfg.Cluster.CentralOnly {
+			models = []config.ModelConfig{}
+		} else {
+			models = cfg.Models
+		}
+	}
+	metrics := obs.NewMetrics()
+	cacheTTL := cfg.Telemetry.CacheTTL.Duration()
+	if cacheTTL <= 0 {
+		cacheTTL = -1 // explicit 0s disables telemetry caching
+	}
+	autoCollector := telemetry.NewCollector(telemetry.Options{
+		GPU:             cfg.Telemetry.GPU,
+		NvidiaSMIPath:   cfg.Telemetry.NvidiaSMIPath,
+		AMDGPUSysfsRoot: cfg.Telemetry.AMDGPUSysfsRoot,
+		MeminfoPath:     cfg.Telemetry.MeminfoPath,
+		CacheTTL:        cacheTTL,
+	})
+	var collector telemetry.Collector = autoCollector
+
+	var mgr *manager.Manager
+	modelOpts := make([]manager.ModelOptions, 0, len(models))
+	selectors := make(map[string]map[string]string, len(cfg.Models))
+	vrms := make(map[string]int64, len(cfg.Models))
+	aliases := make(map[string]string)
+	upstreams := make(map[string]string)
+	gpus := make(map[string]string, len(cfg.Models))
+	pins := make(map[string]bool, len(cfg.Models))
+	for _, mc := range cfg.Models {
+		selectors[mc.Name] = cloneMap(mc.NodeSelector)
+		vrms[mc.Name] = mc.VramMB
+		gpus[mc.Name] = mc.GPU
+		pins[mc.Name] = mc.Pinned
+		for _, alias := range mc.Aliases {
+			alias = strings.TrimSpace(alias)
+			if alias != "" {
+				aliases[alias] = mc.Name
+			}
+		}
+		if mc.UpstreamModel != "" {
+			upstreams[mc.Name] = mc.UpstreamModel
+		}
+	}
+	cancelOrphan := cfg.Scheduler.CancelOrphanWakesEnabled()
+	for _, mc := range models {
+		drv, err := buildDriver(mc, logger, func(err error) {
+			if mgr != nil {
+				mgr.HandleUnexpectedExit(mc.Name, err)
+			}
+		})
+		if err != nil {
+			cleanupDrivers(modelOpts, logger)
+			return nil, fmt.Errorf("model %q: %w", mc.Name, err)
+		}
+		modelOpts = append(modelOpts, manager.ModelOptions{
+			Driver:            drv,
+			IdleTTL:           mc.IdleTTL.Duration(),
+			SleepL2TTL:        mc.SleepL2TTL.Duration(),
+			StartupTimeout:    mc.StartupTimeout.Duration(),
+			NodeSelector:      cloneMap(mc.NodeSelector),
+			GPU:               mc.GPU,
+			MaxQueueDepth:     cfg.Scheduler.MaxQueueDepth,
+			CancelOrphanWakes: &cancelOrphan,
+		})
+	}
+	var err error
+	mgr, err = manager.NewManager(manager.ManagerOptions{
+		Models:  modelOpts,
+		Metrics: metrics,
+		Logger:  logger,
+	})
+	if err != nil {
+		cleanupDrivers(modelOpts, logger)
+		return nil, err
+	}
+
+	evictor := scheduler.NewEvictor(mgr, scheduler.EvictorOptions{
+		Collector:              collector,
+		PollInterval:           cfg.Scheduler.EvictionPollInterval.Duration(),
+		EvictionReleaseTimeout: cfg.Scheduler.EvictionReleaseTimeout.Duration(),
+		SafetyMarginMB:         cfg.Scheduler.SafetyMarginMB,
+		RAMBufferMB:            cfg.Scheduler.RAMBufferMB,
+		MinActiveDuration:      cfg.Scheduler.MinActiveDuration.Duration(),
+		RequireTelemetry:       cfg.Telemetry.RequireTelemetry,
+		Metrics:                metrics,
+		Logger:                 logger,
+	})
+	evictor.SetModelGPUResolver(mgr.ModelGPU)
+	mgr.SetAdmitter(evictor)
+	mgr.SetRestingTargetSelector(evictor.ChooseRestingTarget)
+
+	leases := lease.NewManager(evictor, cfg.Scheduler.DefaultLeaseTTL.Duration(), cfg.Scheduler.MaxLeaseTTL.Duration())
+	evictor.SetLeaseReserve(leases.ReservedVRAMMB)
+	evictor.SetLeaseReserveByGPU(leases.ReservedVRAMMBForGPU)
+
+	registry := cluster.NewRegistry(cfg.Cluster.NodeTTL.Duration())
+	sweeper := scheduler.NewSweeper(mgr, cfg.Scheduler.SweepInterval.Duration(), logger)
+
+	p := proxy.New(proxy.Options{
+		Manager:               mgr,
+		Leases:                leases,
+		Registry:              registry,
+		Telemetry:             collector,
+		Metrics:               metrics,
+		Logger:                logger,
+		ModelSelector:         selectors,
+		ModelVRAM:             vrms,
+		ModelAliases:          aliases,
+		ModelUpstream:         upstreams,
+		ModelGPU:              gpus,
+		ModelPinned:           pins,
+		SafetyMarginMB:        cfg.Scheduler.SafetyMarginMB,
+		MaxJSONBodyBytes:      cfg.Server.MaxJSONBodyMB << 20,
+		MaxMultipartBodyBytes: cfg.Server.MaxMultipartBodyMB << 20,
+		CentralOnly:           cfg.Cluster.CentralOnly,
+		Auth: proxy.AuthOptions{
+			APIKeys:      readAPIKeysEnv(cfg.Server.Auth.APIKeysEnv),
+			AdminToken:   readTokenEnv(cfg.Server.Auth.AdminTokenEnv),
+			ClusterToken: readTokenEnv(cfg.Cluster.AuthTokenEnv),
+		},
+		MetricsPath: cfg.Observability.MetricsPath,
+	})
+	_ = ctx
+
+	metrics.SetSnapshotSource(func() obs.SnapshotSources {
+		var src obs.SnapshotSources
+		for _, s := range mgr.Snapshots() {
+			src.Models = append(src.Models, obs.ModelMetrics{
+				Model: s.ID, State: string(s.State), InFlight: s.InFlight, Queued: s.Queued,
+			})
+		}
+		src.ActiveLeases = leases.Count()
+		src.ReservedVRAMMB = leases.ReservedVRAMMB()
+		if collector != nil {
+			tctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			snap, collectErr := collector.Collect(tctx)
+			cancel()
+			if collectErr == nil {
+				src.RAMAvailableMB = snap.MemAvailableMB
+				if snap.GPUAvailable {
+					if len(snap.GPUs) > 0 {
+						for _, g := range snap.GPUs {
+							vendor := g.Vendor
+							if vendor == "" {
+								vendor = snap.GPUVendor
+							}
+							src.GPUs = append(src.GPUs, obs.GPUMetrics{
+								GPU: strconv.Itoa(g.Index), Vendor: vendor,
+								TotalMB: g.VRAMTotalMB, UsedMB: g.VRAMUsedMB, FreeMB: g.VRAMFreeMB,
+							})
+						}
+					} else {
+						src.GPUs = append(src.GPUs, obs.GPUMetrics{
+							GPU: "all", Vendor: snap.GPUVendor,
+							TotalMB: snap.VRAMTotalMB, UsedMB: snap.VRAMUsedMB, FreeMB: snap.VRAMFreeMB,
+						})
+					}
+				}
+			}
+		}
+		return src
+	})
+
+	return &App{
+		Config:        cfg,
+		Logger:        logger,
+		Manager:       mgr,
+		Evictor:       evictor,
+		Sweeper:       sweeper,
+		Leases:        leases,
+		Registry:      registry,
+		Collector:     collector,
+		AutoCollector: autoCollector,
+		Metrics:       metrics,
+		Proxy:         p,
+		Handler:       p.Handler(),
+	}, nil
+}
+
+// Start launches background sweepers until ctx is cancelled.
+func (a *App) Start(ctx context.Context) {
+	go a.Sweeper.Run(ctx)
+	go a.Leases.RunSweeper(ctx, a.Config.Scheduler.LeaseSweepInterval.Duration(), func(l lease.Lease) {
+		a.Logger.Info("lease expired", "lease_id", l.ID, "holder", l.Holder, "vram_mb", l.VRAMMB)
+	})
+	go a.Registry.RunPruner(ctx, a.Config.Cluster.HeartbeatInterval.Duration(), func(ids []string) {
+		a.Logger.Info("pruned stale nodes", "nodes", ids)
+	})
+}
+
+// Close releases drivers and background resources.
+func (a *App) Close(ctx context.Context) error {
+	return a.Manager.Close(ctx)
+}
+
+func readAPIKeysEnv(envName string) []string {
+	if strings.TrimSpace(envName) == "" {
+		return nil
+	}
+	raw := os.Getenv(envName)
+	if raw == "" {
+		return nil
+	}
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == ' ' || r == '\t'
+	})
+	var keys []string
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f != "" {
+			keys = append(keys, f)
+		}
+	}
+	return keys
+}
+
+func readTokenEnv(envName string) string {
+	if strings.TrimSpace(envName) == "" {
+		return ""
+	}
+	return strings.TrimSpace(os.Getenv(envName))
+}
+
+func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(error)) (driver.EngineDriver, error) {
+	switch mc.Engine {
+	case config.EngineMock:
+		return driver.NewMockDriver(mc.Name, driver.MockOptions{
+			WakeDelay:         mc.Mock.WakeDelay.Duration(),
+			SleepDelay:        mc.Mock.SleepDelay.Duration(),
+			StreamTokenDelay:  mc.Mock.StreamTokenDelay.Duration(),
+			VRAMRequiredMB:    mc.VramMB,
+			HostRAMRequiredMB: mc.HostRAMMB,
+		})
+	case config.EngineVLLMSleep:
+		reload := mc.ReloadOnUnknownSleepEnabled()
+		return driver.NewSleepHTTPDriver(driver.SleepHTTPOptions{
+			ID:                   mc.Name,
+			Endpoint:             mc.Endpoint,
+			VRAMRequiredMB:       mc.VramMB,
+			HostRAMRequiredMB:    mc.HostRAMMB,
+			HealthPath:           mc.HealthPath,
+			ReloadOnUnknownSleep: &reload,
+		})
+	case config.EngineProcess:
+		return driver.NewProcessDriver(driver.ProcessOptions{
+			ID:                mc.Name,
+			Command:           mc.Command,
+			Env:               mc.Env,
+			VRAMRequiredMB:    mc.VramMB,
+			HostRAMRequiredMB: mc.HostRAMMB,
+			StartupTimeout:    mc.StartupTimeout.Duration(),
+			ShutdownTimeout:   mc.ShutdownTimeout.Duration(),
+			HealthPath:        mc.HealthPath,
+			LogWriter:         driver.NewSlogLineWriter(logger, mc.Name),
+			OnExit:            onProcessExit,
+		})
+	case config.EnginePinned:
+		return driver.NewPinnedDriver(driver.PinnedOptions{
+			ID:                mc.Name,
+			Endpoint:          mc.Endpoint,
+			VRAMRequiredMB:    mc.VramMB,
+			HostRAMRequiredMB: mc.HostRAMMB,
+		})
+	case config.EngineK8sPod:
+		kp := mc.K8sPod
+		if kp == nil {
+			return nil, fmt.Errorf("k8s_pod configuration missing")
+		}
+		mounts := make([]driver.K8sVolumeMount, 0, len(kp.VolumeMounts))
+		for _, vm := range kp.VolumeMounts {
+			mounts = append(mounts, driver.K8sVolumeMount{
+				Name: vm.Name, PVCName: vm.PVCName, HostPath: vm.HostPath,
+				MountPath: vm.MountPath, ReadOnly: vm.ReadOnly,
+			})
+		}
+		gpuEnvValue := kp.GPUEnvValue
+		if gpuEnvValue == "" && mc.GPU != "" && !strings.EqualFold(strings.TrimSpace(mc.GPU), "auto") {
+			g := strings.TrimSpace(mc.GPU)
+			if strings.HasPrefix(strings.ToLower(g), "name:") {
+				g = strings.TrimSpace(g[len("name:"):])
+			}
+			gpuEnvValue = g
+		}
+		return driver.NewK8sPodDriver(driver.K8sPodOptions{
+			ID:                mc.Name,
+			Namespace:         kp.Namespace,
+			PodName:           kp.PodNamePrefix,
+			Image:             kp.Image,
+			Command:           kp.Command,
+			Args:              kp.Args,
+			Env:               kp.Env,
+			ContainerPort:     kp.ContainerPort,
+			RuntimeClass:      kp.RuntimeClass,
+			NodeName:          kp.NodeName,
+			ServiceAccount:    kp.ServiceAccount,
+			Kubeconfig:        kp.Kubeconfig,
+			Labels:            kp.Labels,
+			VolumeMounts:      mounts,
+			GPUEnvVar:         kp.GPUEnvVar,
+			GPUEnvValue:       gpuEnvValue,
+			VRAMRequiredMB:    mc.VramMB,
+			HostRAMRequiredMB: mc.HostRAMMB,
+			StartupTimeout:    mc.StartupTimeout.Duration(),
+			ShutdownTimeout:   mc.ShutdownTimeout.Duration(),
+			HealthPath:        mc.HealthPath,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported engine %q", mc.Engine)
+	}
+}
+
+func cleanupDrivers(opts []manager.ModelOptions, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, mo := range opts {
+		if closer, ok := mo.Driver.(interface{ Close(context.Context) error }); ok {
+			if err := closer.Close(ctx); err != nil {
+				logger.Warn("driver close failed", "model", mo.Driver.ID(), "error", err)
+			}
+		}
+	}
+}
+
+func cloneMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}

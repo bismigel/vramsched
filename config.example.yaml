@@ -1,0 +1,116 @@
+# vramsched example configuration.
+# All fields are validated strictly: unknown keys are rejected.
+
+server:
+  listen_addr: ":8080"
+  read_header_timeout: 10s
+  shutdown_timeout: 15s
+  max_json_body_mb: 32
+  max_multipart_body_mb: 256
+  # Optional bearer auth; values are environment variable names (never literals).
+  auth:
+    api_keys_env: ""
+    admin_token_env: ""
+
+observability:
+  service_name: vramsched
+  # Leave empty to disable OTLP export. For Langfuse use:
+  # https://langfuse.example.com/api/public/otel/v1/traces
+  otlp_endpoint: ""
+  otlp_headers: {}
+  metrics_path: /metrics
+
+telemetry:
+  # auto, nvidia, amd, or none
+  gpu: auto
+  nvidia_smi_path: nvidia-smi
+  amd_gpu_sysfs_root: /sys/class/drm
+  meminfo_path: /proc/meminfo
+  # Coalesces nvidia-smi/amd-smi polls (0s disables caching).
+  cache_ttl: 250ms
+  # Fail closed if GPU telemetry is unavailable (recommended on GPU nodes).
+  require_telemetry: false
+
+scheduler:
+  sweep_interval: 15s
+  eviction_poll_interval: 250ms
+  eviction_release_timeout: 15s
+  safety_margin_mb: 512
+  ram_buffer_mb: 1024
+  default_lease_ttl: 5m
+  max_lease_ttl: 24h
+  lease_sweep_interval: 5s
+  # Minimum time a freshly woken model stays resident before batch/api may evict it.
+  min_active_duration: 0s
+  cancel_orphan_wakes: true
+  # 0 means unlimited queued requests per model.
+  max_queue_depth: 0
+
+cluster:
+  enabled: false
+  central_only: false
+  node_id: ""
+  node_labels: {}
+  agent_listen_addr: ":8090"
+  scheduler_url: http://vramsched.default.svc.cluster.local:8080
+  advertise_url: ""
+  heartbeat_interval: 10s
+  node_ttl: 30s
+  auth_token_env: ""
+
+models:
+  - name: qwen2.5-7b-instruct
+    engine: mock
+    vram_mb: 16384
+    host_ram_mb: 16384
+    idle_ttl: 5m
+    sleep_l2_ttl: 5m
+    startup_timeout: 2m
+    shutdown_timeout: 10s
+    gpu: "auto"
+    aliases: ["qwen-7b"]
+    node_selector:
+      kubernetes.io/arch: amd64
+    mock:
+      wake_delay: 250ms
+      sleep_delay: 150ms
+      stream_token_delay: 5ms
+
+  - name: llama-3.1-8b-instruct
+    engine: vllm_sleep
+    endpoint: http://vllm-llama.default.svc.cluster.local:8000
+    vram_mb: 20480
+    host_ram_mb: 20480
+    idle_ttl: 10m
+    startup_timeout: 3m
+    reload_on_unknown_sleep: true
+    node_selector:
+      gpu.vendor: nvidia
+
+  - name: strata-coder-14b
+    engine: process
+    command:
+      - /usr/local/bin/llama-server
+      - --model
+      - /models/coder-14b.gguf
+      - --host
+      - 127.0.0.1
+      - --port
+      - "${PORT}"
+    env:
+      LLAMA_LOG_LEVEL: info
+    vram_mb: 12288
+    host_ram_mb: 0
+    idle_ttl: 5m
+    startup_timeout: 2m
+    shutdown_timeout: 10s
+    health_path: /health
+    gpu: "1"
+
+  - name: whisper-large-v3
+    engine: pinned
+    pinned: true
+    endpoint: http://whisper.default.svc.cluster.local:8000
+    vram_mb: 4096
+    node_selector:
+      gpu.vendor: nvidia

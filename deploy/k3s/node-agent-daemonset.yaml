@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vramsched-node-agent
+  labels:
+    app.kubernetes.io/name: vramsched
+    app.kubernetes.io/component: node-agent
+---
+# The k8s_pod engine driver (when enabled) creates/deletes Pods in its target
+# namespace. If your engine Pods live in a different namespace (e.g. inference),
+# create the same Role/RoleBinding there.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vramsched-node-agent-pods
+  labels:
+    app.kubernetes.io/name: vramsched
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vramsched-node-agent-pods
+  labels:
+    app.kubernetes.io/name: vramsched
+subjects:
+  - kind: ServiceAccount
+    name: vramsched-node-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vramsched-node-agent-pods
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vramsched-node-agent
+  labels:
+    app.kubernetes.io/name: vramsched
+    app.kubernetes.io/component: node-agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vramsched
+      app.kubernetes.io/component: node-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vramsched
+        app.kubernetes.io/component: node-agent
+    spec:
+      serviceAccountName: vramsched-node-agent
+      tolerations:
+        - operator: Exists
+      # For NVIDIA GPU nodes, uncomment runtimeClassName (or patch per node
+      # pool). ROCm nodes use the host /dev/kfd + /dev/dri mounts instead.
+      # runtimeClassName: nvidia
+      hostNetwork: false
+      containers:
+        - name: node-agent
+          image: ghcr.io/bismigel/vramsched:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/node-agent"]
+          args:
+            - "--config"
+            - "/etc/vramsched/config.yaml"
+            - "--scheduler-url"
+            - "http://vramsched.default.svc.cluster.local:8080"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: "all"
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: "utility,compute"
+          ports:
+            - name: agent-http
+              containerPort: 8090
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: agent-http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: agent-http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          securityContext:
+            # The node agent needs read access to GPU devices and host sysfs.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vramsched
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: host-proc-meminfo
+              mountPath: /host/proc/meminfo
+              readOnly: true
+            - name: host-sys
+              mountPath: /host/sys
+              readOnly: true
+            - name: dev
+              mountPath: /dev
+      volumes:
+        - name: config
+          configMap:
+            name: vramsched-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: host-proc-meminfo
+          hostPath:
+            path: /proc/meminfo
+            type: File
+        - name: host-sys
+          hostPath:
+            path: /sys
+            type: Directory
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory

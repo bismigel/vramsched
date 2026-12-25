@@ -1,0 +1,11 @@
+# built binaries
+/vramsched
+/vramsched-node-agent
+*.test
+*.out
+
+# local scratch
+/floorplan/
+
+# editor/OS
+.DS_Store

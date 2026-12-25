@@ -83,6 +83,7 @@ models:
     host_ram_mb: 20480
     idle_ttl: 10m
     startup_timeout: 3m
+    api_key_env: ""
     reload_on_unknown_sleep: true
     node_selector:
       gpu.vendor: nvidia

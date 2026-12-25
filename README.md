@@ -7,7 +7,7 @@ It exposes an OpenAI-compatible HTTP gateway, keeps an explicit finite state mac
 ## Features
 
 - **OpenAI-compatible proxy**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `GET /v1/models/{id}`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`
-- **Model aliases and upstream model rewriting**: `models[].aliases` map friendly names to canonical models; `models[].upstream_model` rewrites the outgoing `"model"` field for JSON and multipart requests
+- **Model aliases, upstream rewriting, and backend auth**: `models[].aliases` map friendly names to canonical models; `models[].upstream_model` rewrites the outgoing `"model"` field for JSON and multipart requests; `models[].api_key_env` injects a backend `Authorization: Bearer` header (client tokens are stripped before reaching local engines)
 - **Zero-buffering SSE**: `httputil.ReverseProxy` with `FlushInterval: -1`
 - **Strict per-model FSM**: `Unloaded -> Starting -> Active -> SleepingL1/SleepingL2 -> Stopping -> Unloaded`
 - **Thundering-herd coalescing**: N concurrent requests for a sleeping model trigger exactly one driver `Acquire()`
@@ -72,7 +72,7 @@ Important top-level sections:
 - `telemetry`: `gpu: auto|nvidia|amd|none`, `nvidia_smi_path`, `amd_gpu_sysfs_root`, `meminfo_path`, `cache_ttl` (default 250ms; `0s` disables), `require_telemetry`
 - `scheduler`: sweep interval, eviction poll interval, `eviction_release_timeout` (default 15s), safety margin, RAM buffer, lease TTLs, `min_active_duration`, `cancel_orphan_wakes`, `max_queue_depth`
 - `cluster`: node agent / central scheduler settings, including `central_only: true` for a GPU-less central scheduler and env-name `auth_token_env`
-- `models`: per-model `engine`, `vram_mb`, `host_ram_mb`, `idle_ttl`, `sleep_l2_ttl`, `startup_timeout`, `shutdown_timeout`, `health_path`, `node_selector`, `gpu`, `aliases`, `upstream_model`, `reload_on_unknown_sleep`, `k8s_pod`, driver-specific fields
+- `models`: per-model `engine`, `vram_mb`, `host_ram_mb`, `idle_ttl`, `sleep_l2_ttl`, `startup_timeout`, `shutdown_timeout`, `health_path`, `node_selector`, `gpu`, `aliases`, `upstream_model`, `api_key_env` (env var name for a backend `Authorization: Bearer` key), `reload_on_unknown_sleep`, `k8s_pod`, driver-specific fields
 
 ### State machine
 

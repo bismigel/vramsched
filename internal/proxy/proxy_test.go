@@ -1039,3 +1039,54 @@ func TestProxyAdminModelControls(t *testing.T) {
 		t.Fatalf("after unload state = %s", snap.State)
 	}
 }
+
+func TestProxyBackendAPIKeyInjectionAndStrip(t *testing.T) {
+	var mu sync.Mutex
+	seenAuth := map[string]string{}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		seenAuth[payload.Model] = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer backend.Close()
+
+	keyed, _ := driver.NewPinnedDriver(driver.PinnedOptions{ID: "pinned-key", Endpoint: backend.URL, VRAMRequiredMB: 1024})
+	nokey, _ := driver.NewPinnedDriver(driver.PinnedOptions{ID: "pinned-nokey", Endpoint: backend.URL, VRAMRequiredMB: 1024})
+	_, _, srv := newProxyHarness(t, Options{
+		ModelAPIKey: map[string]string{"pinned-key": "gaming-key"},
+	},
+		manager.ModelOptions{Driver: keyed, IdleTTL: time.Minute, StartupTimeout: time.Second},
+		manager.ModelOptions{Driver: nokey, IdleTTL: time.Minute, StartupTimeout: time.Second},
+	)
+
+	do := func(model string) {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"`+model+`","messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer vramsched-client-secret")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d", model, resp.StatusCode)
+		}
+	}
+	do("pinned-key")
+	do("pinned-nokey")
+	mu.Lock()
+	defer mu.Unlock()
+	if got := seenAuth["pinned-key"]; got != "Bearer gaming-key" {
+		t.Fatalf("keyed backend Authorization = %q, want Bearer gaming-key", got)
+	}
+	if got := seenAuth["pinned-nokey"]; got != "" {
+		t.Fatalf("no-key backend received Authorization = %q, want empty (must not leak client token)", got)
+	}
+}

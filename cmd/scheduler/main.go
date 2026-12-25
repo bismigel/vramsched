@@ -69,6 +69,8 @@ func run(args []string) error {
 		return runLease(args[1:])
 	case "model":
 		return runModel(args[1:])
+	case "mode":
+		return runMode(args[1:])
 	case "help", "-h", "--help":
 		printUsage()
 		return nil
@@ -86,6 +88,7 @@ Usage:
   vramsched doctor --config config.yaml
   vramsched status [--scheduler http://127.0.0.1:8080] [--token TOKEN]
   vramsched model  [--scheduler URL] [--token TOKEN] [--level 1|2] <wake|sleep|unload> <model-name>
+  vramsched mode   [--scheduler URL] [--token TOKEN] list | status <mode> | set <mode> <option>
   vramsched lease  --vram 18000 [--gpu 0] [--ttl 10m] [--acquire-timeout 5m]
                    [--holder job] [--priority batch] [--token TOKEN]
                    [--node-selector key=val,key=val] -- <command...>
@@ -413,6 +416,70 @@ func runLease(args []string) error {
 		}
 		return fmt.Errorf("run wrapped command: %w", err)
 	}
+	return nil
+}
+
+func runMode(args []string) error {
+	fs := flag.NewFlagSet("mode", flag.ContinueOnError)
+	schedulerURL := fs.String("scheduler", envOr("VRAMSCHED_URL", "http://127.0.0.1:8080"), "scheduler base URL")
+	token := fs.String("token", envOr("VRAMSCHED_ADMIN_TOKEN", ""), "admin bearer token")
+	if err := fs.Parse(reorderModelArgs(args)); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	base := strings.TrimRight(*schedulerURL, "/")
+
+	method := http.MethodGet
+	path := "/api/v1/modes"
+	var body []byte
+	var timeout = 15 * time.Second
+	switch {
+	case len(pos) == 0 || (len(pos) == 1 && pos[0] == "list"):
+		// list modes
+	case len(pos) == 1:
+		path = "/api/v1/modes/" + url.PathEscape(pos[0])
+	case len(pos) == 2 && pos[0] == "status":
+		path = "/api/v1/modes/" + url.PathEscape(pos[1])
+	case len(pos) == 3 && pos[0] == "set":
+		method = http.MethodPost
+		path = "/api/v1/modes/" + url.PathEscape(pos[1])
+		body = []byte(fmt.Sprintf(`{"option":%q}`, pos[2]))
+		timeout = 5 * time.Minute
+	case len(pos) == 2:
+		method = http.MethodPost
+		path = "/api/v1/modes/" + url.PathEscape(pos[0])
+		body = []byte(fmt.Sprintf(`{"option":%q}`, pos[1]))
+		timeout = 5 * time.Minute
+	default:
+		return &exitError{code: 2, err: errors.New("usage: vramsched mode [flags] list | status <mode> | set <mode> <option>")}
+	}
+
+	req, err := http.NewRequest(method, base+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if *token != "" {
+		req.Header.Set("Authorization", "Bearer "+*token)
+	}
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("mode request: %w", err)
+	}
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("mode request: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, respBody, "", "  "); err != nil {
+		_, _ = os.Stdout.Write(respBody)
+		return nil
+	}
+	fmt.Fprintln(os.Stdout, pretty.String())
 	return nil
 }
 

@@ -8,6 +8,7 @@ It exposes an OpenAI-compatible HTTP gateway, keeps an explicit finite state mac
 
 - **OpenAI-compatible proxy**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `GET /v1/models/{id}`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`
 - **Model aliases, upstream rewriting, and backend auth**: `models[].aliases` map friendly names to canonical models; `models[].upstream_model` rewrites the outgoing `"model"` field for JSON and multipart requests; `models[].api_key_env` injects a backend `Authorization: Bearer` header (client tokens are stripped before reaching local engines)
+- **Switchable modes**: `modes.<name>` groups mutually exclusive non-pinned models under a stable alias (`alias`, `default`, `options`); `POST /api/v1/modes/{name}` evicts the other option's model and wakes the selected one, so a gateway alias stays constant while the backing model changes
 - **Zero-buffering SSE**: `httputil.ReverseProxy` with `FlushInterval: -1`
 - **Strict per-model FSM**: `Unloaded -> Starting -> Active -> SleepingL1/SleepingL2 -> Stopping -> Unloaded`
 - **Thundering-herd coalescing**: N concurrent requests for a sleeping model trigger exactly one driver `Acquire()`
@@ -26,7 +27,7 @@ It exposes an OpenAI-compatible HTTP gateway, keeps an explicit finite state mac
 - **RAM-aware idle sweeper**: `Active -> SleepingL1` respects `MemAvailable`, with two-stage TTLs (`idle_ttl`, `sleep_l2_ttl`)
 - **GPU Lease API**: create/renew/delete per-GPU leases with the same admission controller; automatic expiry; leases forwarded to the best node agent by central schedulers
 - **Optional env-backed bearer auth**: separate inference, admin, and cluster token scopes; `/healthz` and `/metrics` stay public
-- **CLI**: `serve`, `doctor`, `status`, `lease`, `model wake|sleep|unload`
+- **CLI**: `serve`, `doctor`, `status`, `lease`, `model wake|sleep|unload`, `mode list|status|set`
 - **Multi-node k3s**: node-agent DaemonSet heartbeats with per-GPU and lease-reservation data, placement scorer with optimistic in-flight penalties, dial-failure failover, and RBAC for `k8s_pod`
 - **Observability**: W3C `traceparent` extraction/propagation, OTel spans (`scheduler.queue_wait`, `scheduler.evict`, `scheduler.wake_model`) with HTTP status/error status, race-free custom Prometheus collector at `/metrics`
 
@@ -170,6 +171,50 @@ Admission is serialized per GPU (or GPU group) in priority order (`interactive >
 
 The background sweeper transitions idle models `Active -> SleepingL1` after `idle_ttl` (respecting live `MemAvailable`), then `SleepingL1 -> SleepingL2/Unloaded` after `sleep_l2_ttl` (defaults to `idle_ttl`). Pinned models and models with in-flight/queued requests are skipped.
 
+## Switchable modes
+
+A mode groups mutually exclusive models (for example Qwen and Glimmer on one 20 GB A4500) under a stable alias that a gateway can keep pointing at:
+
+```yaml
+modes:
+  a4500:
+    alias: local-a4500
+    default: qwen
+    options:
+      qwen: qwen4-35b-a3b
+      glimmer: Muse-Glimmer-1.5-30B
+```
+
+- Every option must reference an existing **non-pinned** model in the same config.
+- Requests to the mode alias (or mode name) resolve to the active option's model id and rewrite the outgoing `model` field accordingly.
+- `GET /api/v1/modes` / `GET /api/v1/modes/{name}` report the active option, active model, and live state of each option's model.
+- `POST /api/v1/modes/{name}` with `{"option":"glimmer"}` (or `{"model":"Muse-Glimmer-1.5-30B"}`) pre-checks in-flight/pinned models, evicts the other option's models to `Unloaded`, waits for that transition, then wakes the selected model. If a model has in-flight requests the switch returns `409 Conflict` without disturbing it.
+- On restart the mode returns to its configured `default` option.
+
+CLI:
+
+```bash
+vramsched mode list
+vramsched mode status a4500
+vramsched mode set a4500 glimmer
+```
+
+## Pi extension (`/a4500` mode toggle)
+
+`integrations/pi/vramsched-mode.ts` is a pi extension that toggles a configured mode from inside pi and registers a
+`vramsched_mode` tool for the agent:
+
+```bash
+ln -sfn /mnt/dev/projects/vramsched/integrations/pi/vramsched-mode.ts ~/.pi/agent/extensions/vramsched-mode.ts
+# /reload in pi, then:
+#   /a4500            picker (active option marked)
+#   /a4500 status     live mode/model states
+#   /a4500 glimmer    switch directly
+```
+
+Set `VRAMSCHED_URL` (or `~/.config/vramsched/pi.json` / `VRAMSCHED_PI_CONFIG`) and, if admin auth is enabled,
+`VRAMSCHED_ADMIN_TOKEN`. See [`integrations/pi/README.md`](integrations/pi/README.md).
+
 ## GPU Lease API
 
 For QLoRA, image generation, or batch jobs that need exclusive VRAM:
@@ -204,6 +249,7 @@ vramsched serve  --config config.yaml [--log-level info]
 vramsched doctor --config config.yaml
 vramsched status [--scheduler http://127.0.0.1:8080] [--token TOKEN]
 vramsched model  [--scheduler URL] [--token TOKEN] [--level 1|2] <wake|sleep|unload> <model-name>
+vramsched mode   [--scheduler URL] [--token TOKEN] list | status <mode> | set <mode> <option>
 vramsched lease  --vram 18000 [--gpu 0] [--ttl 10m] [--acquire-timeout 5m]
                  [--holder job] [--priority batch] [--token TOKEN]
                  [--node-selector gpu.vendor=nvidia] -- <command...>

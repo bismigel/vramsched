@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -150,6 +151,26 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 	registry := cluster.NewRegistry(cfg.Cluster.NodeTTL.Duration())
 	sweeper := scheduler.NewSweeper(mgr, cfg.Scheduler.SweepInterval.Duration(), logger)
 
+	modeNames := make([]string, 0, len(cfg.Modes))
+	for name := range cfg.Modes {
+		modeNames = append(modeNames, name)
+	}
+	sort.Strings(modeNames)
+	modeDefs := make([]proxy.ModeDef, 0, len(modeNames))
+	for _, name := range modeNames {
+		mc := cfg.Modes[name]
+		alias := strings.TrimSpace(mc.Alias)
+		if alias == "" {
+			alias = name
+		}
+		modeDefs = append(modeDefs, proxy.ModeDef{
+			Name:    name,
+			Alias:   alias,
+			Default: mc.Default,
+			Options: cloneMap(mc.Options),
+		})
+	}
+
 	p := proxy.New(proxy.Options{
 		Manager:               mgr,
 		Leases:                leases,
@@ -164,6 +185,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		ModelGPU:              gpus,
 		ModelPinned:           pins,
 		ModelAPIKey:           apiKeys,
+		Modes:                 modeDefs,
 		SafetyMarginMB:        cfg.Scheduler.SafetyMarginMB,
 		MaxJSONBodyBytes:      cfg.Server.MaxJSONBodyMB << 20,
 		MaxMultipartBodyBytes: cfg.Server.MaxMultipartBodyMB << 20,

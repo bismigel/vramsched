@@ -351,3 +351,73 @@ contexts:
 		t.Error("expected non-nil HTTP client")
 	}
 }
+
+func TestK8sPodDriverResourcesAndAdoptRunning(t *testing.T) {
+	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer healthSrv.Close()
+
+	api := newMockK8sAPI()
+	// Pre-populate an already-running pod to verify startup adoption.
+	api.pods["vramsched-adopt"] = &mockPodState{phase: "Running", podIP: "10.42.0.99"}
+	k8sSrv := httptest.NewServer(api)
+	defer k8sSrv.Close()
+
+	d, err := NewK8sPodDriver(K8sPodOptions{
+		ID:            "adopt",
+		Namespace:     "default",
+		PodName:       "vramsched-adopt",
+		Image:         "llama-server:latest",
+		ContainerPort: 8000,
+		Requests:      map[string]string{"cpu": "2", "memory": "13Gi", "nvidia.com/gpu": "1"},
+		Limits:        map[string]string{"memory": "18Gi", "nvidia.com/gpu": "1"},
+		AdoptRunning:  true,
+		APIServerURL:  k8sSrv.URL,
+		APIClient:     k8sSrv.Client(),
+		HealthClient:  healthSrv.Client(),
+		EndpointBuilder: func(podIP string, port int) string {
+			return healthSrv.URL
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify manifest emits resources.requests and resources.limits.
+	manifest := d.buildPodManifest()
+	containers := manifest["spec"].(map[string]any)["containers"].([]map[string]any)
+	res, ok := containers[0]["resources"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing resources block in pod manifest: %+v", containers[0])
+	}
+	reqs := res["requests"].(map[string]string)
+	lims := res["limits"].(map[string]string)
+	if reqs["nvidia.com/gpu"] != "1" || reqs["memory"] != "13Gi" || lims["memory"] != "18Gi" {
+		t.Fatalf("unexpected resources: reqs=%+v lims=%+v", reqs, lims)
+	}
+
+	// State() adopts the already-running healthy pod without creating a new one.
+	ctx := context.Background()
+	st, err := d.State(ctx)
+	if err != nil {
+		t.Fatalf("State: %v", err)
+	}
+	if st != StateActive {
+		t.Fatalf("State = %s, want Active (adopted)", st)
+	}
+	if d.Endpoint() != healthSrv.URL {
+		t.Fatalf("Endpoint = %q, want %q", d.Endpoint(), healthSrv.URL)
+	}
+	ep, err := d.Acquire(ctx)
+	if err != nil || ep != healthSrv.URL {
+		t.Fatalf("Acquire after adopt = (%q, %v)", ep, err)
+	}
+	if len(api.manifests) != 0 {
+		t.Fatalf("expected 0 pod creations when adopting running pod, got %d", len(api.manifests))
+	}
+}

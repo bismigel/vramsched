@@ -46,6 +46,9 @@ type K8sPodOptions struct {
 	Kubeconfig        string
 	Labels            map[string]string
 	VolumeMounts      []K8sVolumeMount
+	Requests          map[string]string
+	Limits            map[string]string
+	AdoptRunning      bool
 	GPUEnvVar         string
 	GPUEnvValue       string
 	VRAMRequiredMB    int64
@@ -78,6 +81,9 @@ type K8sPodDriver struct {
 	serviceAccount    string
 	labels            map[string]string
 	volumeMounts      []K8sVolumeMount
+	requests          map[string]string
+	limits            map[string]string
+	adoptRunning      bool
 	gpuEnvVar         string
 	gpuEnvValue       string
 	vramRequiredMB    int64
@@ -93,12 +99,13 @@ type K8sPodDriver struct {
 	healthCl   *http.Client
 	endpointFn func(podIP string, port int) string
 
-	opMu     chan struct{}
-	stateMu  sync.RWMutex
-	state    State
-	podIP    string
-	port     int
-	endpoint string
+	opMu       chan struct{}
+	stateMu    sync.RWMutex
+	state      State
+	reconciled bool
+	podIP      string
+	port       int
+	endpoint   string
 }
 
 var _ EngineDriver = (*K8sPodDriver)(nil)
@@ -199,6 +206,9 @@ func NewK8sPodDriver(opts K8sPodOptions) (*K8sPodDriver, error) {
 		serviceAccount:    opts.ServiceAccount,
 		labels:            cloneStringMap(opts.Labels),
 		volumeMounts:      append([]K8sVolumeMount(nil), opts.VolumeMounts...),
+		requests:          cloneStringMap(opts.Requests),
+		limits:            cloneStringMap(opts.Limits),
+		adoptRunning:      opts.AdoptRunning,
 		gpuEnvVar:         opts.GPUEnvVar,
 		gpuEnvValue:       opts.GPUEnvValue,
 		vramRequiredMB:    opts.VRAMRequiredMB,
@@ -260,8 +270,62 @@ func (d *K8sPodDriver) State(ctx context.Context) (State, error) {
 	case <-ctx.Done():
 		return "", ctx.Err()
 	default:
-		return d.getState(), nil
 	}
+	if d.adoptRunning {
+		d.stateMu.RLock()
+		needReconcile := !d.reconciled && d.state == StateUnloaded
+		d.stateMu.RUnlock()
+		if needReconcile {
+			if err := d.lockOp(ctx); err == nil {
+				d.stateMu.RLock()
+				stillNeed := !d.reconciled && d.state == StateUnloaded
+				d.stateMu.RUnlock()
+				if stillNeed {
+					_, _ = d.tryAdoptLocked(ctx)
+					d.stateMu.Lock()
+					d.reconciled = true
+					d.stateMu.Unlock()
+				}
+				d.unlockOp()
+			}
+		}
+	}
+	return d.getState(), nil
+}
+
+func (d *K8sPodDriver) tryAdoptLocked(ctx context.Context) (string, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	pod, found, err := d.getPod(probeCtx)
+	if err != nil || !found {
+		return "", false
+	}
+	if fatalPodReason(pod) != "" || pod.Status.Phase != "Running" || pod.Status.PodIP == "" {
+		return "", false
+	}
+	endpoint := d.endpointFn(pod.Status.PodIP, d.containerPort)
+	healthURL := strings.TrimRight(endpoint, "/") + d.healthPath
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return "", false
+	}
+	resp, err := d.healthCl.Do(req)
+	if err != nil {
+		return "", false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", false
+	}
+	d.stateMu.Lock()
+	d.podIP = pod.Status.PodIP
+	d.port = d.containerPort
+	d.endpoint = endpoint
+	d.state = StateActive
+	d.reconciled = true
+	d.stateMu.Unlock()
+	return endpoint, true
 }
 
 func (d *K8sPodDriver) Endpoint() string {
@@ -439,6 +503,16 @@ func (d *K8sPodDriver) buildPodManifest() map[string]any {
 	if len(mounts) > 0 {
 		container["volumeMounts"] = mounts
 	}
+	if len(d.requests) > 0 || len(d.limits) > 0 {
+		res := map[string]any{}
+		if len(d.requests) > 0 {
+			res["requests"] = cloneStringMap(d.requests)
+		}
+		if len(d.limits) > 0 {
+			res["limits"] = cloneStringMap(d.limits)
+		}
+		container["resources"] = res
+	}
 
 	spec := map[string]any{
 		"restartPolicy": "Never",
@@ -523,6 +597,11 @@ func (d *K8sPodDriver) Acquire(ctx context.Context) (string, error) {
 		ok := d.podIP != ""
 		d.stateMu.RUnlock()
 		if ok {
+			return ep, nil
+		}
+	}
+	if d.adoptRunning {
+		if ep, ok := d.tryAdoptLocked(ctx); ok {
 			return ep, nil
 		}
 	}

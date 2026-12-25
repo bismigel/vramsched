@@ -79,9 +79,29 @@ type Config struct {
 // ModeConfig describes a switchable set of mutually exclusive models (for
 // example qwen vs glimmer on one GPU) exposed under a stable alias.
 type ModeConfig struct {
-	Alias   string            `yaml:"alias"`
-	Default string            `yaml:"default"`
-	Options map[string]string `yaml:"options"`
+	Alias    string            `yaml:"alias"`
+	Default  string            `yaml:"default"`
+	Options  map[string]string `yaml:"options"`
+	KeepWarm *bool             `yaml:"keep_warm"`
+	AutoWake *bool             `yaml:"auto_wake"`
+}
+
+// KeepWarmEnabled reports whether the mode's active model should be exempt from
+// idle-TTL eviction (defaults to true).
+func (m ModeConfig) KeepWarmEnabled() bool {
+	if m.KeepWarm == nil {
+		return true
+	}
+	return *m.KeepWarm
+}
+
+// AutoWakeEnabled reports whether the mode's active option should be woken
+// automatically on scheduler startup (defaults to false).
+func (m ModeConfig) AutoWakeEnabled() bool {
+	if m.AutoWake == nil {
+		return false
+	}
+	return *m.AutoWake
 }
 
 // AuthConfig names environment variables holding optional bearer tokens.
@@ -135,6 +155,7 @@ type SchedulerConfig struct {
 	MinActiveDuration      Duration `yaml:"min_active_duration"`
 	CancelOrphanWakes      *bool    `yaml:"cancel_orphan_wakes"`
 	MaxQueueDepth          int      `yaml:"max_queue_depth"`
+	ModeStateFile          string   `yaml:"mode_state_file"`
 }
 
 // CancelOrphanWakesEnabled reports whether orphan wakes should be aborted when
@@ -171,6 +192,13 @@ type K8sVolumeMount struct {
 	ReadOnly  bool   `yaml:"read_only"`
 }
 
+// K8sPodResources declares container resource requests and limits (for example
+// cpu, memory, and nvidia.com/gpu).
+type K8sPodResources struct {
+	Requests map[string]string `yaml:"requests"`
+	Limits   map[string]string `yaml:"limits"`
+}
+
 // K8sPodConfig configures the native Kubernetes Pod engine driver.
 type K8sPodConfig struct {
 	Namespace      string            `yaml:"namespace"`
@@ -186,8 +214,29 @@ type K8sPodConfig struct {
 	Kubeconfig     string            `yaml:"kubeconfig"`
 	Labels         map[string]string `yaml:"labels"`
 	VolumeMounts   []K8sVolumeMount  `yaml:"volume_mounts"`
+	Resources      *K8sPodResources  `yaml:"resources"`
+	AdoptRunning   *bool             `yaml:"adopt_running"`
 	GPUEnvVar      string            `yaml:"gpu_env_var"`
 	GPUEnvValue    string            `yaml:"gpu_env_value"`
+}
+
+// AdoptRunningEnabled reports whether the k8s_pod driver should adopt an
+// already-running, healthy pod with the same name instead of deleting and
+// recreating it (defaults to true).
+func (k K8sPodConfig) AdoptRunningEnabled() bool {
+	if k.AdoptRunning == nil {
+		return true
+	}
+	return *k.AdoptRunning
+}
+
+// WarmupConfig describes an optional HTTP warmup request executed after
+// /health passes and before the model transitions to Active.
+type WarmupConfig struct {
+	Path    string   `yaml:"path"`
+	Method  string   `yaml:"method"`
+	Body    string   `yaml:"body"`
+	Timeout Duration `yaml:"timeout"`
 }
 
 // ModelConfig describes one servable model and its lifecycle driver.
@@ -210,6 +259,8 @@ type ModelConfig struct {
 	Aliases              []string          `yaml:"aliases"`
 	UpstreamModel        string            `yaml:"upstream_model"`
 	APIKeyEnv            string            `yaml:"api_key_env"`
+	DefaultParams        map[string]any    `yaml:"default_params"`
+	Warmup               *WarmupConfig     `yaml:"warmup"`
 	ReloadOnUnknownSleep *bool             `yaml:"reload_on_unknown_sleep"`
 	Mock                 MockConfig        `yaml:"mock"`
 	K8sPod               *K8sPodConfig     `yaml:"k8s_pod"`
@@ -387,6 +438,14 @@ func (c *Config) applyDefaults() {
 			}
 			if m.K8sPod.PodNamePrefix == "" {
 				m.K8sPod.PodNamePrefix = "vramsched-" + sanitizeDNSName(m.Name)
+			}
+		}
+		if m.Warmup != nil {
+			if m.Warmup.Method == "" {
+				m.Warmup.Method = "POST"
+			}
+			if !m.Warmup.Timeout.IsSet() {
+				m.Warmup.Timeout = NewDuration(2 * time.Minute)
 			}
 		}
 	}
@@ -581,6 +640,7 @@ func (c *Config) Validate() error {
 	for alias, modelName := range seenAliases {
 		identifierOwner[alias] = "alias of " + modelName
 	}
+	modelModeOwner := make(map[string]string)
 	for modeName, mc := range c.Modes {
 		if strings.TrimSpace(modeName) == "" || strings.TrimSpace(modeName) != modeName {
 			return fmt.Errorf("modes: invalid mode name %q", modeName)
@@ -610,6 +670,9 @@ func (c *Config) Validate() error {
 			if strings.TrimSpace(opt) == "" || strings.TrimSpace(opt) != opt {
 				return fmt.Errorf("modes[%q]: invalid option name %q", modeName, opt)
 			}
+			if strings.EqualFold(opt, "off") {
+				return fmt.Errorf("modes[%q]: option name %q is reserved for unloading the mode", modeName, opt)
+			}
 			target = strings.TrimSpace(target)
 			if target == "" {
 				return fmt.Errorf("modes[%q]: option %q has empty model", modeName, opt)
@@ -627,6 +690,10 @@ func (c *Config) Validate() error {
 			if !found {
 				return fmt.Errorf("modes[%q]: option %q references unknown model %q", modeName, opt, target)
 			}
+			if prevMode, owned := modelModeOwner[target]; owned && prevMode != modeName {
+				return fmt.Errorf("modes[%q]: model %q is already owned by mode %q", modeName, target, prevMode)
+			}
+			modelModeOwner[target] = modeName
 		}
 		identifierOwner[modeName] = "mode " + modeName
 		if alias != modeName {
@@ -745,6 +812,28 @@ func (m *ModelConfig) validate(label string) error {
 		}
 	}
 
+	for k := range m.DefaultParams {
+		if strings.TrimSpace(k) == "" {
+			return fmt.Errorf("%s: default_params keys must not be empty", label)
+		}
+		if k == "model" {
+			return fmt.Errorf("%s: default_params must not set \"model\"; use upstream_model instead", label)
+		}
+	}
+	if m.Warmup != nil {
+		if !strings.HasPrefix(m.Warmup.Path, "/") {
+			return fmt.Errorf("%s: warmup.path %q must start with /", label, m.Warmup.Path)
+		}
+		switch strings.ToUpper(strings.TrimSpace(m.Warmup.Method)) {
+		case "GET", "POST":
+		default:
+			return fmt.Errorf("%s: warmup.method %q must be GET or POST", label, m.Warmup.Method)
+		}
+		if m.Warmup.Timeout.Duration() <= 0 {
+			return fmt.Errorf("%s: warmup.timeout must be > 0", label)
+		}
+	}
+
 	if m.Engine != EngineK8sPod && m.K8sPod != nil {
 		return fmt.Errorf("%s: k8s_pod settings are only valid with engine %q", label, EngineK8sPod)
 	}
@@ -849,6 +938,18 @@ func (m *ModelConfig) validate(label string) error {
 			hasHost := strings.TrimSpace(vm.HostPath) != ""
 			if hasPVC == hasHost {
 				return fmt.Errorf("%s: exactly one of pvc_name or host_path is required", vlabel)
+			}
+		}
+		if m.K8sPod.Resources != nil {
+			for k, v := range m.K8sPod.Resources.Requests {
+				if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+					return fmt.Errorf("%s: k8s_pod.resources.requests keys and values must not be empty", label)
+				}
+			}
+			for k, v := range m.K8sPod.Resources.Limits {
+				if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+					return fmt.Errorf("%s: k8s_pod.resources.limits keys and values must not be empty", label)
+				}
 			}
 		}
 	}

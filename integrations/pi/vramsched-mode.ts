@@ -1,13 +1,16 @@
 // vramsched-mode: toggle a vramsched model mode (for example the A4500 qwen/glimmer switch) from inside pi.
 //
-//   /a4500                 picker: active model marked, enter switches, esc cancels
+//   /a4500                 picker: active option and live engine state shown, enter switches, esc cancels
 //   /a4500 status          show active option/model and live state of each option
-//   /a4500 glimmer         switch directly (server evicts the other model and wakes this one)
+//   /a4500 list            list all configured vramsched modes
+//   /a4500 glimmer         switch directly (with confirmation; evicts the other model and wakes this one)
+//   /a4500 off             unload the GPU and put the mode in off state (with confirmation)
 //
-// Also registers a `vramsched_mode` tool so the agent can inspect/switch the mode when asked.
+// Also registers a `vramsched_mode` tool so the agent can inspect mode status, or request a switch
+// (which ALWAYS requires interactive confirmation via ctx.ui.confirm and refuses headless switches).
 //
 // Configuration:
-//   VRAMSCHED_URL            scheduler base URL (default tries 127.0.0.1:18082, then the in-cluster Service, then 127.0.0.1:8080)
+//   VRAMSCHED_URL            scheduler base URL (default tries 127.0.0.1:18082, 127.0.0.1:8080, then in-cluster Service)
 //   VRAMSCHED_ADMIN_TOKEN    admin bearer token (if vramsched auth is enabled)
 //   VRAMSCHED_MODE           mode name (default "a4500")
 //   VRAMSCHED_PI_CONFIG      optional JSON file (default ~/.config/vramsched/pi.json) with {url, token_env, token, mode}
@@ -21,11 +24,15 @@ import path from "node:path";
 
 const SWITCH_TIMEOUT_MS = 420_000;
 const STATUS_TIMEOUT_MS = 15_000;
+// Local host endpoints first so host-side pi never stalls waiting on unresolvable .svc.cluster.local DNS.
 const DEFAULT_URLS = [
   "http://127.0.0.1:18082",
-  "http://vramsched.inference.svc.cluster.local:8080",
   "http://127.0.0.1:8080",
+  "http://vramsched.inference.svc.cluster.local:8080",
 ];
+
+// Best-effort cache of known option names for tab completion (populated on first status fetch).
+let cachedOptions = ["qwen", "glimmer"];
 
 function configPath() {
   return process.env.VRAMSCHED_PI_CONFIG || path.join(process.env.HOME || "", ".config/vramsched/pi.json");
@@ -80,7 +87,6 @@ async function request(pathname, { method = "GET", body, signal, timeoutMs = STA
     } catch (err) {
       lastErr = err;
       if (signal?.aborted) throw err;
-      // URL-level failure (connection refused/timeout): try the next candidate.
       continue;
     }
     const text = await res.text();
@@ -102,12 +108,20 @@ async function request(pathname, { method = "GET", body, signal, timeoutMs = STA
   const why = lastErr?.message || String(lastErr || "unreachable");
   throw new Error(
     `vramsched unreachable (tried ${bases.join(", ")}): ${why}. ` +
-      `Set VRAMSCHED_URL, or run: kubectl --kubeconfig ~/.kube/malunggay-ai.yaml -n inference port-forward svc/vramsched 18082:8080`,
+      `Set VRAMSCHED_URL (e.g. https://vramsched.lan), or run: ` +
+      `kubectl --kubeconfig ~/.kube/malunggay-ai.yaml -n inference port-forward svc/vramsched 18082:8080`,
   );
 }
 
-function getMode(mode, signal) {
-  return request(`/api/v1/modes/${encodeURIComponent(mode)}`, { signal, timeoutMs: STATUS_TIMEOUT_MS });
+async function listModes(signal) {
+  return request("/api/v1/modes", { signal, timeoutMs: STATUS_TIMEOUT_MS });
+}
+
+async function getMode(mode, signal) {
+  const st = await request(`/api/v1/modes/${encodeURIComponent(mode)}`, { signal, timeoutMs: STATUS_TIMEOUT_MS });
+  const opts = Object.keys(st?.options || {}).sort();
+  if (opts.length > 0) cachedOptions = opts;
+  return st;
 }
 
 function switchMode(mode, option, signal) {
@@ -119,21 +133,49 @@ function switchMode(mode, option, signal) {
   });
 }
 
+function activeLabel(st) {
+  if (st.switching) return `switching -> ${st.switching_to || "?"}`;
+  if (!st.active_option || st.active_option === "off") return "off (GPU released)";
+  const state = st.model_states?.[st.active_model]?.state || "Unknown";
+  return `${st.active_option} -> ${st.active_model} (${state})`;
+}
+
 function modeSummary(st) {
   const states = st.model_states || {};
   const options = st.options || {};
-  const lines = [`${st.name} (alias ${st.alias}): active ${st.active_option} -> ${st.active_model}`];
+  const lines = [`${st.name} (alias ${st.alias}): ${activeLabel(st)}`];
   for (const opt of Object.keys(options).sort()) {
     const model = options[opt];
     const ms = states[model] || {};
-    const mark = opt === st.active_option ? "●" : "○";
+    const isActive = opt === st.active_option;
+    const mark = isActive ? "●" : "○";
     const extra = [];
     if (ms.state) extra.push(ms.state);
     if (ms.in_flight) extra.push(`in_flight ${ms.in_flight}`);
     if (ms.gpu) extra.push(`gpu ${ms.gpu}`);
     lines.push(`  ${mark} ${opt.padEnd(10)} ${model}${extra.length ? " — " + extra.join(", ") : ""}`);
   }
+  const offMark = st.active_option === "off" ? "●" : "○";
+  lines.push(`  ${offMark} ${"off".padEnd(10)} release GPU (returns 503 until switched on)`);
   return lines.join("\n");
+}
+
+function confirmDetails(mode, option, st) {
+  if (option === "off") {
+    return {
+      title: `Release ${mode} GPU (set off)?`,
+      body:
+        `This evicts ${st?.active_option || "the active model"}${st?.active_model ? ` (${st.active_model})` : ""} ` +
+        `and returns 503 for ${st?.alias || mode} until switched back on. Requests in flight are refused, not interrupted.`,
+    };
+  }
+  const targetModel = st?.options?.[option] || option;
+  return {
+    title: `Switch ${mode} to ${option}?`,
+    body:
+      `This evicts ${st?.active_option || "the current model"}${st?.active_model ? ` (${st.active_model})` : ""} ` +
+      `and cold-loads ${option} (${targetModel}). Requests in flight are refused, not interrupted.`,
+  };
 }
 
 export default function vramschedModeExtension(pi) {
@@ -141,102 +183,159 @@ export default function vramschedModeExtension(pi) {
     name: "vramsched_mode",
     label: "vramsched mode",
     description:
-      "Inspect or switch a vramsched model mode (e.g. the A4500 qwen/glimmer switch). Omit option to read status; " +
-      "pass option to switch, which evicts the other option's model and cold-loads the selected one (seconds to ~2 min). " +
+      "Inspect or switch a vramsched model mode (e.g. the A4500 qwen/glimmer/off switch). Omit option to read status; " +
+      "pass option ('qwen', 'glimmer', or 'off') to request a switch, which always prompts the user for confirmation " +
+      "because it evicts the other option's model and cold-loads the selected one (seconds to ~2 min). " +
       "Do not switch repeatedly or per request.",
     parameters: {
       type: "object",
       properties: {
         mode: { type: "string", description: "Mode name (default a4500, or $VRAMSCHED_MODE)" },
-        option: { type: "string", description: "Option to switch to (e.g. qwen, glimmer). Omit to inspect status." },
+        option: {
+          type: "string",
+          description: "Option to switch to (e.g. qwen, glimmer, off). Omit to inspect status.",
+        },
       },
       additionalProperties: false,
     },
-    async execute(_id, params, signal) {
+    async execute(_id, params, signal, _onUpdate, ctx) {
       const mode = String(params?.mode || defaultMode()).trim() || defaultMode();
       const option = String(params?.option || "").trim();
       if (!option) {
         const st = await getMode(mode, signal);
         return { content: [{ type: "text", text: modeSummary(st) }], details: { mode, status: st } };
       }
+      // Guard GPU eviction behind interactive confirmation; never let an unattended agent thrash the card.
+      if (!ctx?.hasUI || !ctx?.ui?.confirm) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Refused to switch ${mode} to ${option} without interactive confirmation. Ask the user to run /a4500 ${option}.`,
+            },
+          ],
+          details: { mode, option, refused: true },
+        };
+      }
+      const cur = await getMode(mode, signal);
+      const { title, body } = confirmDetails(mode, option, cur);
+      const ok = await ctx.ui.confirm(title, body);
+      if (!ok) {
+        return {
+          content: [{ type: "text", text: `Cancelled switching ${mode} to ${option}.` }],
+          details: { mode, option, cancelled: true },
+        };
+      }
       const st = await switchMode(mode, option, signal);
+      try {
+        ctx?.ui?.setStatus?.("vramsched-mode", `${mode}: ${st.active_option}`);
+      } catch {
+        // best-effort
+      }
       return {
-        content: [{ type: "text", text: `Switched ${mode} to ${option}.\n${modeSummary(st)}` }],
-        details: { mode, option, status: st },
+        content: [{ type: "text", text: `Switched ${mode} to ${st.active_option}.\n${modeSummary(st)}` }],
+        details: { mode, option: st.active_option, status: st },
       };
     },
   });
 
   pi.registerCommand("a4500", {
-    description: "Toggle the A4500 mode via vramsched: picker, /a4500 <option>, or /a4500 status",
+    description: "Toggle the A4500 mode via vramsched: picker, /a4500 <option|off>, /a4500 status, or /a4500 list",
+    getArgumentCompletions: (prefix) => {
+      const p = String(prefix || "");
+      const items = [
+        ...cachedOptions.map((opt) => ({ value: opt, label: `${opt} — switch mode to ${opt}` })),
+        { value: "off", label: "off — unload GPU and pause mode" },
+        { value: "status", label: "status — show active option and live model states" },
+        { value: "list", label: "list — list all configured vramsched modes" },
+      ];
+      const hits = items.filter((i) => i.value.startsWith(p));
+      return hits.length ? hits : null;
+    },
     handler: async (args, ctx) => {
       const mode = defaultMode();
       const arg = String(args || "").trim();
       const notify = (text, kind = "info") => {
         if (ctx?.ui?.notify) ctx.ui.notify(text, kind);
-        else if (pi?.sendMessage) pi.sendMessage({ customType: "a4500-mode", content: text, display: true }, { triggerTurn: false });
+        else if (pi?.sendMessage) {
+          pi.sendMessage({ customType: "a4500-mode", content: text, display: true }, { triggerTurn: false });
+        }
       };
-      const setFooter = (text) => {
+      const setFooter = (st) => {
         try {
-          ctx?.ui?.setStatus?.("vramsched-mode", text);
+          if (!st) return;
+          const label = st.active_option === "off" ? `${st.name}: off` : `${st.name}: ${st.active_option}`;
+          ctx?.ui?.setStatus?.("vramsched-mode", label);
         } catch {
           // footer status is best-effort
         }
       };
 
       try {
+        if (arg === "list") {
+          const res = await listModes();
+          const data = Array.isArray(res?.data) ? res.data : [];
+          if (!data.length) return notify("no modes configured on vramsched", "info");
+          return notify(data.map((m) => modeSummary(m)).join("\n\n"), "info");
+        }
+
+        const st = await getMode(mode);
+        setFooter(st);
+
         if (arg === "status") {
-          const st = await getMode(mode);
-          setFooter(`${mode}: ${st.active_option}`);
           return notify(modeSummary(st), "info");
         }
-
-        if (arg) {
-          notify(`switching ${mode} to ${arg}… (evicts the other model; cold load can take seconds to ~2 min)`, "info");
-          const st = await switchMode(mode, arg);
-          setFooter(`${mode}: ${st.active_option}`);
-          return notify(modeSummary(st), "info");
-        }
-
-        let st;
-        try {
-          st = await getMode(mode);
-        } catch (err) {
-          return notify(`a4500: ${err.message}`, "error");
-        }
-        setFooter(`${mode}: ${st.active_option}`);
 
         const opts = Object.keys(st.options || {}).sort();
-        if (!ctx?.hasUI || !ctx?.ui?.select) {
-          return notify(`${modeSummary(st)}\n\nswitch with /a4500 <option>`, "info");
+        let option = arg;
+        if (!option) {
+          if (!ctx?.hasUI || !ctx?.ui?.select) {
+            return notify(`${modeSummary(st)}\n\nswitch with /a4500 <option|off>`, "info");
+          }
+          const choices = [...opts, "off"];
+          const labels = choices.map((opt) => {
+            if (opt === "off") {
+              const mark = st.active_option === "off" ? "●" : "○";
+              return `${mark} ${"off".padEnd(10)} release GPU (returns 503 until switched on)${st.active_option === "off" ? "  (active)" : ""}`;
+            }
+            const model = st.options[opt];
+            const ms = st.model_states?.[model] || {};
+            const mark = opt === st.active_option ? "●" : "○";
+            const state = ms.state || "Unknown";
+            const badge = opt === st.active_option ? (state === "Active" ? "  (active, loaded)" : `  (active, ${state})`) : "";
+            return `${mark} ${opt.padEnd(10)} ${model} — ${state}${badge}`;
+          });
+          const title = `${st.name} mode — ${activeLabel(st)} · enter switches, esc cancels`;
+          const picked = await ctx.ui.select(title, labels);
+          if (!picked) return;
+          option = choices[labels.indexOf(picked)] || "";
+          if (!option) return;
         }
-        const labels = opts.map((opt) => {
-          const model = st.options[opt];
-          const ms = st.model_states?.[model] || {};
-          const mark = opt === st.active_option ? "●" : "○";
-          const state = ms.state || "?";
-          return `${mark} ${opt.padEnd(10)} ${model} — ${state}${opt === st.active_option ? " (loaded)" : ""}`;
-        });
-        const title = `A4500 mode — active ${st.active_option} (${st.active_model}) · enter switches, esc cancels`;
-        const picked = await ctx.ui.select(title, labels);
-        if (!picked) return;
-        const index = labels.indexOf(picked);
-        const option = opts[index];
-        if (!option) return;
-        if (option === st.active_option && st.model_states?.[st.options[option]]?.state === "Active") {
+
+        if (option !== "off" && !opts.includes(option)) {
+          return notify(`unknown option '${option}' — have: ${[...opts, "off"].join(", ")}, status, list`, "error");
+        }
+        if (option === "off" && st.active_option === "off") {
+          return notify(`${mode} is already off`, "info");
+        }
+        if (option !== "off" && option === st.active_option && st.model_states?.[st.options[option]]?.state === "Active") {
           return notify(`${option} is already the active loaded option`, "info");
         }
-        if (ctx?.ui?.confirm) {
-          const ok = await ctx.ui.confirm(
-            `Switch ${mode} to ${option}?`,
-            `This evicts ${st.active_option} (${st.active_model}) and cold-loads ${option} (${st.options[option]}). ` +
-              `Requests in flight are refused, not interrupted.`,
-          );
+
+        if (ctx?.hasUI && ctx?.ui?.confirm) {
+          const { title, body } = confirmDetails(mode, option, st);
+          const ok = await ctx.ui.confirm(title, body);
           if (!ok) return notify("cancelled", "info");
         }
-        notify(`switching ${mode} to ${option}… (cold load can take seconds to ~2 min)`, "info");
+
+        notify(
+          option === "off"
+            ? `releasing ${mode} GPU…`
+            : `switching ${mode} to ${option}… (evicts the other model; cold load can take seconds to ~2 min)`,
+          "info",
+        );
         const st2 = await switchMode(mode, option);
-        setFooter(`${mode}: ${st2.active_option}`);
+        setFooter(st2);
         notify(modeSummary(st2), "info");
       } catch (err) {
         notify(`a4500: ${err.message}`, "error");

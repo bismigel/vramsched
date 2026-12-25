@@ -304,7 +304,7 @@ func TestParseV2Validation(t *testing.T) {
 		{
 			name:    "k8s_pod volume mount both pvc and hostPath",
 			yaml:    "server:\n  listen_addr: ':8080'\nmodels:\n  - name: m\n    engine: k8s_pod\n    k8s_pod:\n      image: img\n      volume_mounts:\n        - name: v\n          pvc_name: p\n          host_path: /h\n          mount_path: /data\n",
-			wantErr: "exactly one of pvc_name or host_path",
+			wantErr: "exactly one of pvc_name, host_path, or empty_dir",
 		},
 		{
 			name:    "k8s_pod block on process rejected",

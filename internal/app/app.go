@@ -358,7 +358,7 @@ func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(
 		mounts := make([]driver.K8sVolumeMount, 0, len(kp.VolumeMounts))
 		for _, vm := range kp.VolumeMounts {
 			mounts = append(mounts, driver.K8sVolumeMount{
-				Name: vm.Name, PVCName: vm.PVCName, HostPath: vm.HostPath,
+				Name: vm.Name, PVCName: vm.PVCName, HostPath: vm.HostPath, EmptyDir: vm.EmptyDir,
 				MountPath: vm.MountPath, ReadOnly: vm.ReadOnly,
 			})
 		}
@@ -380,6 +380,7 @@ func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(
 			Namespace:         kp.Namespace,
 			PodName:           kp.PodNamePrefix,
 			Image:             kp.Image,
+			ImagePullPolicy:   kp.ImagePullPolicy,
 			Command:           kp.Command,
 			Args:              kp.Args,
 			Env:               kp.Env,

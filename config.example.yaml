@@ -115,3 +115,13 @@ models:
     vram_mb: 4096
     node_selector:
       gpu.vendor: nvidia
+
+# Optional mutually exclusive model modes (a stable alias resolves to the
+# active option; switching evicts the other option's model and wakes the target).
+modes:
+  a4500:
+    alias: local-a4500
+    default: qwen
+    options:
+      qwen: qwen2.5-7b-instruct
+      coder: strata-coder-14b

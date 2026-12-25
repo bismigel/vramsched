@@ -67,12 +67,21 @@ func (d Duration) MarshalYAML() (any, error) { return d.String(), nil }
 
 // Config is the top-level vramsched configuration.
 type Config struct {
-	Server        ServerConfig        `yaml:"server"`
-	Observability ObservabilityConfig `yaml:"observability"`
-	Telemetry     TelemetryConfig     `yaml:"telemetry"`
-	Scheduler     SchedulerConfig     `yaml:"scheduler"`
-	Cluster       ClusterConfig       `yaml:"cluster"`
-	Models        []ModelConfig       `yaml:"models"`
+	Server        ServerConfig          `yaml:"server"`
+	Observability ObservabilityConfig   `yaml:"observability"`
+	Telemetry     TelemetryConfig       `yaml:"telemetry"`
+	Scheduler     SchedulerConfig       `yaml:"scheduler"`
+	Cluster       ClusterConfig         `yaml:"cluster"`
+	Models        []ModelConfig         `yaml:"models"`
+	Modes         map[string]ModeConfig `yaml:"modes"`
+}
+
+// ModeConfig describes a switchable set of mutually exclusive models (for
+// example qwen vs glimmer on one GPU) exposed under a stable alias.
+type ModeConfig struct {
+	Alias   string            `yaml:"alias"`
+	Default string            `yaml:"default"`
+	Options map[string]string `yaml:"options"`
 }
 
 // AuthConfig names environment variables holding optional bearer tokens.
@@ -560,6 +569,68 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("%s: alias %q already used by model %q", label, alias, owner)
 			}
 			seenAliases[alias] = m.Name
+		}
+	}
+
+	// Validate modes: their name/alias must not collide with models/aliases and
+	// every option must reference an existing, non-pinned model.
+	identifierOwner := make(map[string]string)
+	for name := range seen {
+		identifierOwner[name] = "model"
+	}
+	for alias, modelName := range seenAliases {
+		identifierOwner[alias] = "alias of " + modelName
+	}
+	for modeName, mc := range c.Modes {
+		if strings.TrimSpace(modeName) == "" || strings.TrimSpace(modeName) != modeName {
+			return fmt.Errorf("modes: invalid mode name %q", modeName)
+		}
+		if owner, clash := identifierOwner[modeName]; clash {
+			return fmt.Errorf("modes[%q]: name collides with %s", modeName, owner)
+		}
+		alias := strings.TrimSpace(mc.Alias)
+		if alias == "" {
+			alias = modeName
+		}
+		if alias != modeName {
+			if owner, clash := identifierOwner[alias]; clash {
+				return fmt.Errorf("modes[%q]: alias %q collides with %s", modeName, alias, owner)
+			}
+		}
+		if len(mc.Options) == 0 {
+			return fmt.Errorf("modes[%q]: options must contain at least one option", modeName)
+		}
+		if strings.TrimSpace(mc.Default) == "" {
+			return fmt.Errorf("modes[%q]: default option is required", modeName)
+		}
+		if _, ok := mc.Options[mc.Default]; !ok {
+			return fmt.Errorf("modes[%q]: default option %q is not in options", modeName, mc.Default)
+		}
+		for opt, target := range mc.Options {
+			if strings.TrimSpace(opt) == "" || strings.TrimSpace(opt) != opt {
+				return fmt.Errorf("modes[%q]: invalid option name %q", modeName, opt)
+			}
+			target = strings.TrimSpace(target)
+			if target == "" {
+				return fmt.Errorf("modes[%q]: option %q has empty model", modeName, opt)
+			}
+			found := false
+			for i := range c.Models {
+				if c.Models[i].Name == target {
+					if c.Models[i].Pinned {
+						return fmt.Errorf("modes[%q]: option %q references pinned model %q; modes require non-pinned models", modeName, opt, target)
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("modes[%q]: option %q references unknown model %q", modeName, opt, target)
+			}
+		}
+		identifierOwner[modeName] = "mode " + modeName
+		if alias != modeName {
+			identifierOwner[alias] = "mode alias of " + modeName
 		}
 	}
 	return nil

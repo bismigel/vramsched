@@ -38,6 +38,7 @@ type Options struct {
 	ModelGPU              map[string]string // canonical model id -> configured GPU spec
 	ModelPinned           map[string]bool
 	ModelAPIKey           map[string]string // canonical model id -> backend bearer token
+	Modes                 []ModeDef
 	SafetyMarginMB        int64
 	MaxJSONBodyBytes      int64
 	MaxMultipartBodyBytes int64
@@ -76,6 +77,11 @@ type Proxy struct {
 
 	remoteLeaseMu sync.RWMutex
 	remoteLeases  map[string]remoteLeaseRef
+
+	modes           map[string]*modeEntry
+	modeIdentifiers map[string]string
+	modeMu          sync.RWMutex
+	modeOpMu        sync.Mutex
 }
 
 // New constructs a Proxy.
@@ -107,7 +113,7 @@ func New(opts Options) *Proxy {
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.ResponseHeaderTimeout = 0 // long TTFT / SSE streams must not time out
 
-	return &Proxy{
+	p := &Proxy{
 		metricsPath:      metricsPath,
 		manager:          opts.Manager,
 		leases:           opts.Leases,
@@ -131,7 +137,11 @@ func New(opts Options) *Proxy {
 		client:           &http.Client{Transport: transport, Timeout: 5 * time.Minute},
 		remoteInFlight:   make(map[string]int),
 		remoteLeases:     make(map[string]remoteLeaseRef),
+		modes:            make(map[string]*modeEntry),
+		modeIdentifiers:  make(map[string]string),
 	}
+	p.initModes(opts.Modes)
+	return p
 }
 
 // Handler returns the full HTTP handler with all routes registered.
@@ -171,6 +181,7 @@ func (p *Proxy) Handler() http.Handler {
 	p.registerLeaseRoutes(mux)
 	p.registerClusterRoutes(mux)
 	p.registerAdminModelRoutes(mux)
+	p.registerModeRoutes(mux)
 	return obs.HTTPMiddleware(mux)
 }
 
@@ -187,6 +198,13 @@ func (p *Proxy) canonicalModel(requested string) string {
 			return canonical
 		}
 	}
+	p.modeMu.RLock()
+	if me := p.modeByIdentifierLocked(requested); me != nil {
+		model := me.options[me.activeOption]
+		p.modeMu.RUnlock()
+		return model
+	}
+	p.modeMu.RUnlock()
 	return requested
 }
 
@@ -316,6 +334,14 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 			})
 		}
 	}
+	for _, obj := range p.modeListObjects() {
+		id := obj["id"].(string)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		data = append(data, obj)
+	}
 	if p.registry != nil {
 		for _, node := range p.registry.List() {
 			for modelID, state := range node.Models {
@@ -349,6 +375,10 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 
 func (p *Proxy) handleModelGet(w http.ResponseWriter, r *http.Request) {
 	requested := r.PathValue("id")
+	if obj, ok := p.modePublicObject(requested); ok {
+		writeJSON(w, http.StatusOK, obj)
+		return
+	}
 	canonical := p.canonicalModel(requested)
 	if snap, ok := p.manager.ModelSnapshot(canonical); ok {
 		obj := p.modelObject(canonical, string(snap.State), snap.Pinned, snap.GPU, p.aliasesFor(canonical))
@@ -423,9 +453,13 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 
 	canonical := p.canonicalModel(model)
 	metricModel = canonical
-	if upstream := p.modelUpstream[canonical]; upstream != "" && upstream != model {
+	targetModel := canonical
+	if upstream := p.modelUpstream[canonical]; upstream != "" {
+		targetModel = upstream
+	}
+	if targetModel != model {
 		if isMultipart {
-			newCleanup, rerr := RewriteMultipartModel(r, upstream)
+			newCleanup, rerr := RewriteMultipartModel(r, targetModel)
 			if rerr != nil {
 				writeJSONError(w, http.StatusBadRequest, "rewrite multipart model: "+rerr.Error(), "invalid_request_error")
 				return
@@ -433,7 +467,7 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 			cleanup()
 			cleanup = newCleanup
 		} else {
-			if rerr := RewriteJSONModel(r, upstream); rerr != nil {
+			if rerr := RewriteJSONModel(r, targetModel); rerr != nil {
 				writeJSONError(w, http.StatusBadRequest, "rewrite JSON model: "+rerr.Error(), "invalid_request_error")
 				return
 			}

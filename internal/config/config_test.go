@@ -378,3 +378,73 @@ func TestParseAPIKeyEnvValidation(t *testing.T) {
 		t.Fatalf("literal api_key_env error = %v", err)
 	}
 }
+
+func TestParseModesValidation(t *testing.T) {
+	base := `server:
+  listen_addr: ":8080"
+models:
+  - name: qwen
+    engine: mock
+  - name: glimmer
+    engine: mock
+  - name: pin
+    engine: pinned
+    pinned: true
+    endpoint: http://example:8000
+`
+	valid := base + `modes:
+  a4500:
+    alias: local-a4500
+    default: qwen
+    options:
+      qwen: qwen
+      glimmer: glimmer
+`
+	cfg, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatalf("valid modes rejected: %v", err)
+	}
+	if cfg.Modes["a4500"].Default != "qwen" || cfg.Modes["a4500"].Options["glimmer"] != "glimmer" {
+		t.Fatalf("modes parsed wrong: %+v", cfg.Modes)
+	}
+
+	badCases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"missing default", "modes:\n  a4500:\n    options:\n      qwen: qwen\n", "default option is required"},
+		{"unknown default", "modes:\n  a4500:\n    default: nope\n    options:\n      qwen: qwen\n", "is not in options"},
+		{"unknown model ref", "modes:\n  a4500:\n    default: qwen\n    options:\n      qwen: missing\n", "unknown model"},
+		{"pinned model ref", "modes:\n  a4500:\n    default: pin\n    options:\n      pin: pin\n", "pinned model"},
+		{"mode name collides", "modes:\n  qwen:\n    default: a\n    options:\n      a: glimmer\n", "name collides"},
+		{"alias collides model alias", base + "    aliases: [fast]\n" + "modes:\n  a4500:\n    alias: fast\n    default: qwen\n    options:\n      qwen: qwen\n", "alias \"fast\" collides"},
+		{"no options", "modes:\n  a4500:\n    default: qwen\n    options: {}\n", "at least one option"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			yaml := base + tc.extra
+			if tc.name == "alias collides model alias" {
+				yaml = `server:
+  listen_addr: ":8080"
+models:
+  - name: qwen
+    engine: mock
+    aliases: [fast]
+  - name: glimmer
+    engine: mock
+modes:
+  a4500:
+    alias: fast
+    default: qwen
+    options:
+      qwen: qwen
+`
+			}
+			_, err := Parse([]byte(yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}

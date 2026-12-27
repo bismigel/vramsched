@@ -369,19 +369,20 @@ func TestK8sPodDriverResourcesAndAdoptRunning(t *testing.T) {
 	defer k8sSrv.Close()
 
 	d, err := NewK8sPodDriver(K8sPodOptions{
-		ID:              "adopt",
-		Namespace:       "default",
-		PodName:         "vramsched-adopt",
-		Image:           "llama-server:latest",
-		ImagePullPolicy: "IfNotPresent",
-		ContainerPort:   8000,
-		VolumeMounts:    []K8sVolumeMount{{Name: "data", EmptyDir: true, MountPath: "/data"}},
-		Requests:        map[string]string{"cpu": "2", "memory": "13Gi", "nvidia.com/gpu": "1"},
-		Limits:          map[string]string{"memory": "18Gi", "nvidia.com/gpu": "1"},
-		AdoptRunning:    true,
-		APIServerURL:    k8sSrv.URL,
-		APIClient:       k8sSrv.Client(),
-		HealthClient:    healthSrv.Client(),
+		ID:                "adopt",
+		Namespace:         "default",
+		PodName:           "vramsched-adopt",
+		Image:             "llama-server:latest",
+		ImagePullPolicy:   "IfNotPresent",
+		ContainerPort:     8000,
+		PriorityClassName: "inference-critical",
+		VolumeMounts:      []K8sVolumeMount{{Name: "data", EmptyDir: true, MountPath: "/data"}},
+		Requests:          map[string]string{"cpu": "2", "memory": "13Gi", "nvidia.com/gpu": "1"},
+		Limits:            map[string]string{"memory": "18Gi", "nvidia.com/gpu": "1"},
+		AdoptRunning:      true,
+		APIServerURL:      k8sSrv.URL,
+		APIClient:         k8sSrv.Client(),
+		HealthClient:      healthSrv.Client(),
 		EndpointBuilder: func(podIP string, port int) string {
 			return healthSrv.URL
 		},
@@ -396,6 +397,9 @@ func TestK8sPodDriverResourcesAndAdoptRunning(t *testing.T) {
 	containers := spec["containers"].([]map[string]any)
 	if containers[0]["imagePullPolicy"] != "IfNotPresent" {
 		t.Fatalf("imagePullPolicy = %v", containers[0]["imagePullPolicy"])
+	}
+	if spec["priorityClassName"] != "inference-critical" {
+		t.Fatalf("priorityClassName = %v", spec["priorityClassName"])
 	}
 	vols := spec["volumes"].([]map[string]any)
 	if len(vols) != 1 || vols[0]["emptyDir"] == nil {

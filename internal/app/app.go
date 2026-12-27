@@ -387,6 +387,7 @@ func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(
 			ContainerPort:     kp.ContainerPort,
 			RuntimeClass:      kp.RuntimeClass,
 			NodeName:          kp.NodeName,
+			PriorityClassName: kp.PriorityClassName,
 			ServiceAccount:    kp.ServiceAccount,
 			Kubeconfig:        kp.Kubeconfig,
 			Labels:            kp.Labels,

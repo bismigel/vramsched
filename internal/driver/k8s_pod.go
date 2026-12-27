@@ -44,6 +44,7 @@ type K8sPodOptions struct {
 	ContainerPort     int
 	RuntimeClass      string
 	NodeName          string
+	PriorityClassName string
 	ServiceAccount    string
 	Kubeconfig        string
 	Labels            map[string]string
@@ -81,6 +82,7 @@ type K8sPodDriver struct {
 	containerPort     int
 	runtimeClass      string
 	nodeName          string
+	priorityClassName string
 	serviceAccount    string
 	labels            map[string]string
 	volumeMounts      []K8sVolumeMount
@@ -215,6 +217,7 @@ func NewK8sPodDriver(opts K8sPodOptions) (*K8sPodDriver, error) {
 		containerPort:     opts.ContainerPort,
 		runtimeClass:      opts.RuntimeClass,
 		nodeName:          opts.NodeName,
+		priorityClassName: opts.PriorityClassName,
 		serviceAccount:    opts.ServiceAccount,
 		labels:            cloneStringMap(opts.Labels),
 		volumeMounts:      append([]K8sVolumeMount(nil), opts.VolumeMounts...),
@@ -541,6 +544,9 @@ func (d *K8sPodDriver) buildPodManifest() map[string]any {
 	}
 	if d.nodeName != "" {
 		spec["nodeName"] = d.nodeName
+	}
+	if d.priorityClassName != "" {
+		spec["priorityClassName"] = d.priorityClassName
 	}
 	if d.serviceAccount != "" {
 		spec["serviceAccountName"] = d.serviceAccount

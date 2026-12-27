@@ -202,24 +202,25 @@ type K8sPodResources struct {
 
 // K8sPodConfig configures the native Kubernetes Pod engine driver.
 type K8sPodConfig struct {
-	Namespace       string            `yaml:"namespace"`
-	PodNamePrefix   string            `yaml:"pod_name_prefix"`
-	Image           string            `yaml:"image"`
-	ImagePullPolicy string            `yaml:"image_pull_policy"`
-	Command         []string          `yaml:"command"`
-	Args            []string          `yaml:"args"`
-	Env             map[string]string `yaml:"env"`
-	ContainerPort   int               `yaml:"container_port"`
-	RuntimeClass    string            `yaml:"runtime_class"`
-	NodeName        string            `yaml:"node_name"`
-	ServiceAccount  string            `yaml:"service_account"`
-	Kubeconfig      string            `yaml:"kubeconfig"`
-	Labels          map[string]string `yaml:"labels"`
-	VolumeMounts    []K8sVolumeMount  `yaml:"volume_mounts"`
-	Resources       *K8sPodResources  `yaml:"resources"`
-	AdoptRunning    *bool             `yaml:"adopt_running"`
-	GPUEnvVar       string            `yaml:"gpu_env_var"`
-	GPUEnvValue     string            `yaml:"gpu_env_value"`
+	Namespace         string            `yaml:"namespace"`
+	PodNamePrefix     string            `yaml:"pod_name_prefix"`
+	Image             string            `yaml:"image"`
+	ImagePullPolicy   string            `yaml:"image_pull_policy"`
+	Command           []string          `yaml:"command"`
+	Args              []string          `yaml:"args"`
+	Env               map[string]string `yaml:"env"`
+	ContainerPort     int               `yaml:"container_port"`
+	RuntimeClass      string            `yaml:"runtime_class"`
+	NodeName          string            `yaml:"node_name"`
+	ServiceAccount    string            `yaml:"service_account"`
+	Kubeconfig        string            `yaml:"kubeconfig"`
+	Labels            map[string]string `yaml:"labels"`
+	PriorityClassName string            `yaml:"priority_class_name"`
+	VolumeMounts      []K8sVolumeMount  `yaml:"volume_mounts"`
+	Resources         *K8sPodResources  `yaml:"resources"`
+	AdoptRunning      *bool             `yaml:"adopt_running"`
+	GPUEnvVar         string            `yaml:"gpu_env_var"`
+	GPUEnvValue       string            `yaml:"gpu_env_value"`
 }
 
 // AdoptRunningEnabled reports whether the k8s_pod driver should adopt an

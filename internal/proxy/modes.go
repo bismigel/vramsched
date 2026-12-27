@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bismigel/vramsched/internal/driver"
 	"github.com/bismigel/vramsched/internal/manager"
@@ -268,8 +269,17 @@ func (p *Proxy) IsModelIdleExempt(modelID string) bool {
 	return me.options[me.activeOption] == modelID
 }
 
+const (
+	autoWakeInitialBackoff = 10 * time.Second
+	autoWakeMaxBackoff     = 2 * time.Minute
+)
+
 // AutoWakeModes wakes the active option of every mode configured with
-// auto_wake: true (skipping modes that are currently off).
+// auto_wake: true (skipping modes that are currently off). A wake that fails
+// for a transient reason (for example a pod still terminating and holding its
+// ResourceQuota request, or capacity being reclaimed) is retried with capped
+// exponential backoff instead of being logged once and forgotten. Each retry
+// re-reads the mode: switching the mode off or to another option cancels it.
 func (p *Proxy) AutoWakeModes(ctx context.Context) {
 	for _, snap := range p.modeListSnapshots() {
 		if !snap.autoWake || snap.activeOption == modeOptionOff || snap.activeModel == "" {
@@ -283,9 +293,57 @@ func (p *Proxy) AutoWakeModes(ctx context.Context) {
 		}
 		p.logger.Info("auto-waking active mode model", "mode", snap.name, "option", snap.activeOption, "model", snap.activeModel)
 		if err := p.manager.Wake(ctx, snap.activeModel, manager.PriorityInteractive); err != nil {
-			p.logger.Warn("auto-wake mode model failed", "mode", snap.name, "option", snap.activeOption, "model", snap.activeModel, "error", err)
+			p.logger.Warn("auto-wake mode model failed; retrying with backoff", "mode", snap.name, "option", snap.activeOption, "model", snap.activeModel, "error", err, "retry_in", autoWakeInitialBackoff.String())
+			go p.retryAutoWakeMode(ctx, snap.name)
 		}
 	}
+}
+
+// retryAutoWakeMode retries waking a mode's active option until it is Active,
+// the mode stops wanting auto-wake (off or option changed/unset), or ctx ends.
+func (p *Proxy) retryAutoWakeMode(ctx context.Context, modeName string) {
+	backoff := autoWakeInitialBackoff
+	for {
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		snap, ok := p.modeSnapshotByName(modeName)
+		if !ok || !snap.autoWake || snap.activeOption == modeOptionOff || snap.activeModel == "" {
+			return
+		}
+		if !p.manager.HasModel(snap.activeModel) {
+			return
+		}
+		if ms, ok := p.manager.ModelSnapshot(snap.activeModel); ok && ms.State == driver.StateActive {
+			return
+		}
+		if err := p.manager.Wake(ctx, snap.activeModel, manager.PriorityInteractive); err != nil {
+			p.logger.Warn("auto-wake mode model retry failed", "mode", snap.name, "option", snap.activeOption, "model", snap.activeModel, "error", err, "retry_in", backoff.String())
+		} else {
+			p.logger.Info("auto-wake mode model became active after retry", "mode", snap.name, "option", snap.activeOption, "model", snap.activeModel)
+			return
+		}
+		if backoff < autoWakeMaxBackoff {
+			backoff *= 2
+			if backoff > autoWakeMaxBackoff {
+				backoff = autoWakeMaxBackoff
+			}
+		}
+	}
+}
+
+func (p *Proxy) modeSnapshotByName(name string) (modeSnapshot, bool) {
+	p.modeMu.RLock()
+	defer p.modeMu.RUnlock()
+	me := p.modes[name]
+	if me == nil {
+		return modeSnapshot{}, false
+	}
+	return p.snapshotModeLocked(me), true
 }
 
 // resolveRequestModel resolves static aliases and mode aliases and enforces

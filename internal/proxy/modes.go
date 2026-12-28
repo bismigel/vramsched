@@ -28,28 +28,30 @@ type ModeDef struct {
 }
 
 type modeEntry struct {
-	name          string
-	alias         string
-	defaultOption string
-	options       map[string]string
-	keepWarm      bool
-	autoWake      bool
-	activeOption  string // option name or "off"
-	switching     bool
-	switchingTo   string
+	name           string
+	alias          string
+	defaultOption  string
+	options        map[string]string
+	keepWarm       bool
+	autoWake       bool
+	activeOption   string // option name or "off"
+	switching      bool
+	switchingTo    string
+	switchingSince time.Time
 }
 
 type modeSnapshot struct {
-	name          string
-	alias         string
-	defaultOption string
-	activeOption  string
-	activeModel   string
-	options       map[string]string
-	keepWarm      bool
-	autoWake      bool
-	switching     bool
-	switchingTo   string
+	name           string
+	alias          string
+	defaultOption  string
+	activeOption   string
+	activeModel    string
+	options        map[string]string
+	keepWarm       bool
+	autoWake       bool
+	switching      bool
+	switchingTo    string
+	switchingSince time.Time
 }
 
 type modeModelState struct {
@@ -61,16 +63,23 @@ type modeModelState struct {
 }
 
 type modeStatus struct {
-	Name          string                    `json:"name"`
-	Alias         string                    `json:"alias"`
-	DefaultOption string                    `json:"default_option"`
-	ActiveOption  string                    `json:"active_option"`
-	ActiveModel   string                    `json:"active_model"`
-	KeepWarm      bool                      `json:"keep_warm"`
-	Switching     bool                      `json:"switching,omitempty"`
-	SwitchingTo   string                    `json:"switching_to,omitempty"`
-	Options       map[string]string         `json:"options"`
-	ModelStates   map[string]modeModelState `json:"model_states,omitempty"`
+	Name                    string                    `json:"name"`
+	Alias                   string                    `json:"alias"`
+	DefaultOption           string                    `json:"default_option"`
+	ActiveOption            string                    `json:"active_option"`
+	ActiveModel             string                    `json:"active_model"`
+	KeepWarm                bool                      `json:"keep_warm"`
+	Switching               bool                      `json:"switching,omitempty"`
+	SwitchingTo             string                    `json:"switching_to,omitempty"`
+	SwitchingTargetModel    string                    `json:"switching_target_model,omitempty"`
+	SwitchingPhase          string                    `json:"switching_phase,omitempty"`
+	SwitchingSince          *time.Time                `json:"switching_since,omitempty"`
+	SwitchingElapsedSeconds *float64                  `json:"switching_elapsed_seconds,omitempty"`
+	SwitchingPhaseSeconds   *float64                  `json:"switching_phase_elapsed_seconds,omitempty"`
+	ETASeconds              *float64                  `json:"eta_seconds,omitempty"`
+	WakeBenchmark           *manager.WakeBenchmark    `json:"wake_benchmark,omitempty"`
+	Options                 map[string]string         `json:"options"`
+	ModelStates             map[string]modeModelState `json:"model_states,omitempty"`
 }
 
 type modeSetRequest struct {
@@ -85,6 +94,7 @@ type modeAccessError struct {
 	errType    string
 	code       string
 	retryAfter string
+	details    map[string]any
 }
 
 func (p *Proxy) loadModeStateFile() map[string]string {
@@ -230,17 +240,165 @@ func (p *Proxy) snapshotModeLocked(me *modeEntry) modeSnapshot {
 		activeModel = me.options[me.activeOption]
 	}
 	return modeSnapshot{
-		name:          me.name,
-		alias:         me.alias,
-		defaultOption: me.defaultOption,
-		activeOption:  me.activeOption,
-		activeModel:   activeModel,
-		options:       options,
-		keepWarm:      me.keepWarm,
-		autoWake:      me.autoWake,
-		switching:     me.switching,
-		switchingTo:   me.switchingTo,
+		name:           me.name,
+		alias:          me.alias,
+		defaultOption:  me.defaultOption,
+		activeOption:   me.activeOption,
+		activeModel:    activeModel,
+		options:        options,
+		keepWarm:       me.keepWarm,
+		autoWake:       me.autoWake,
+		switching:      me.switching,
+		switchingTo:    me.switchingTo,
+		switchingSince: me.switchingSince,
 	}
+}
+
+// switchProgress describes an in-flight mode switch for status responses and
+// switching error payloads. It never blocks on the manager.
+type switchProgress struct {
+	mode           string
+	option         string
+	targetModel    string
+	phase          string
+	since          time.Time
+	elapsedSeconds float64
+	phaseSeconds   float64
+	etaSeconds     *float64
+	benchmark      *manager.WakeBenchmark
+}
+
+func (p *Proxy) switchProgress(snap modeSnapshot) *switchProgress {
+	if !snap.switching || snap.switchingSince.IsZero() {
+		return nil
+	}
+	now := time.Now().UTC()
+	elapsed := now.Sub(snap.switchingSince).Seconds()
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	pr := &switchProgress{
+		mode:           snap.name,
+		option:         snap.switchingTo,
+		since:          snap.switchingSince,
+		phase:          "switching",
+		elapsedSeconds: elapsed,
+		phaseSeconds:   elapsed,
+	}
+	if snap.switchingTo != "" && snap.switchingTo != modeOptionOff {
+		pr.targetModel = snap.options[snap.switchingTo]
+	}
+	if pr.targetModel != "" && p.manager != nil {
+		if ms, ok := p.manager.ModelSnapshot(pr.targetModel); ok {
+			if ms.State != "" {
+				pr.phase = string(ms.State)
+			}
+			if ms.TransitionPhase != "" {
+				pr.phase = ms.TransitionPhase
+			}
+			wakeElapsed := 0.0
+			if ms.TransitionStartedAt != nil {
+				wakeElapsed = now.Sub(*ms.TransitionStartedAt).Seconds()
+				if wakeElapsed < 0 {
+					wakeElapsed = 0
+				}
+			}
+			if ms.TransitionPhaseStartedAt != nil {
+				pr.phaseSeconds = now.Sub(*ms.TransitionPhaseStartedAt).Seconds()
+				if pr.phaseSeconds < 0 {
+					pr.phaseSeconds = 0
+				}
+			} else {
+				pr.phaseSeconds = wakeElapsed
+			}
+			pr.benchmark = ms.WakeBenchmark
+			if ms.WakeBenchmark != nil {
+				avg := ms.WakeBenchmark.AverageSeconds
+				base := wakeElapsed
+				if pr.phase == "warmup" && ms.WakeBenchmark.WarmupSamples > 0 && ms.WakeBenchmark.AverageWarmupSeconds > 0 {
+					avg = ms.WakeBenchmark.AverageWarmupSeconds
+					base = pr.phaseSeconds
+				}
+				if avg > 0 {
+					eta := avg - base
+					if eta < 0 {
+						eta = 0
+					}
+					pr.etaSeconds = &eta
+				}
+			}
+		}
+	}
+	return pr
+}
+
+func (pr *switchProgress) message() string {
+	phase := pr.phase
+	if phase == "" {
+		phase = "switching"
+	}
+	target := fmt.Sprintf("%q", pr.option)
+	if pr.targetModel != "" {
+		target += fmt.Sprintf(" (%s)", pr.targetModel)
+	}
+	msg := fmt.Sprintf("mode %q is switching to %s; phase=%s", pr.mode, target, phase)
+	msg += fmt.Sprintf(" elapsed=%.1fs phase_elapsed=%.1fs", pr.elapsedSeconds, pr.phaseSeconds)
+	if pr.etaSeconds != nil {
+		msg += fmt.Sprintf(" eta=%.0fs", *pr.etaSeconds)
+	}
+	msg += "; retry shortly"
+	return msg
+}
+
+func (pr *switchProgress) details() map[string]any {
+	out := map[string]any{
+		"mode":                  pr.mode,
+		"switching_to":          pr.option,
+		"phase":                 pr.phase,
+		"since":                 pr.since,
+		"elapsed_seconds":       roundSeconds(pr.elapsedSeconds),
+		"phase_elapsed_seconds": roundSeconds(pr.phaseSeconds),
+	}
+	if pr.targetModel != "" {
+		out["target_model"] = pr.targetModel
+	}
+	if pr.etaSeconds != nil {
+		out["eta_seconds"] = roundSeconds(*pr.etaSeconds)
+	}
+	if pr.benchmark != nil {
+		bm := map[string]any{
+			"samples":         pr.benchmark.Samples,
+			"average_seconds": roundSeconds(pr.benchmark.AverageSeconds),
+		}
+		if pr.benchmark.WarmupSamples > 0 {
+			bm["warmup_samples"] = pr.benchmark.WarmupSamples
+			bm["average_warmup_seconds"] = roundSeconds(pr.benchmark.AverageWarmupSeconds)
+		}
+		out["benchmark"] = bm
+	}
+	return out
+}
+
+func roundSeconds(v float64) float64 {
+	if v < 0 {
+		v = 0
+	}
+	return float64(int64(v*10+0.5)) / 10
+}
+
+func (p *Proxy) modeSwitchingError(snap modeSnapshot) *modeAccessError {
+	merr := &modeAccessError{
+		status:     http.StatusServiceUnavailable,
+		message:    fmt.Sprintf("mode %q is switching to %q; retry shortly", snap.name, snap.switchingTo),
+		errType:    "service_unavailable",
+		code:       "mode_switching",
+		retryAfter: "5",
+	}
+	if pr := p.switchProgress(snap); pr != nil {
+		merr.message = pr.message()
+		merr.details = pr.details()
+	}
+	return merr
 }
 
 func (p *Proxy) lookupMode(identifier string) (modeSnapshot, bool) {
@@ -363,13 +521,7 @@ func (p *Proxy) resolveRequestModel(requested string) (string, *modeAccessError)
 
 	if me := p.modeByIdentifierLocked(requested); me != nil {
 		if me.switching {
-			return "", &modeAccessError{
-				status:     http.StatusServiceUnavailable,
-				message:    fmt.Sprintf("mode %q is switching to %q; retry shortly", me.name, me.switchingTo),
-				errType:    "service_unavailable",
-				code:       "mode_switching",
-				retryAfter: "5",
-			}
+			return "", p.modeSwitchingError(p.snapshotModeLocked(me))
 		}
 		if me.activeOption == modeOptionOff || me.options[me.activeOption] == "" {
 			return "", &modeAccessError{
@@ -387,13 +539,7 @@ func (p *Proxy) resolveRequestModel(requested string) (string, *modeAccessError)
 		me := p.modes[modeName]
 		if me != nil {
 			if me.switching {
-				return "", &modeAccessError{
-					status:     http.StatusServiceUnavailable,
-					message:    fmt.Sprintf("mode %q is switching to %q; retry shortly", me.name, me.switchingTo),
-					errType:    "service_unavailable",
-					code:       "mode_switching",
-					retryAfter: "5",
-				}
+				return "", p.modeSwitchingError(p.snapshotModeLocked(me))
 			}
 			if me.activeOption == modeOptionOff {
 				return "", &modeAccessError{
@@ -420,7 +566,7 @@ func (p *Proxy) resolveRequestModel(requested string) (string, *modeAccessError)
 }
 
 func writeModeAccessError(w http.ResponseWriter, merr *modeAccessError) {
-	writeAPIError(w, merr.status, merr.message, merr.errType, merr.code, merr.retryAfter)
+	writeAPIErrorDetails(w, merr.status, merr.message, merr.errType, merr.code, merr.retryAfter, merr.details)
 }
 
 func (p *Proxy) modeListSnapshots() []modeSnapshot {
@@ -450,6 +596,18 @@ func (p *Proxy) buildModeStatus(snap modeSnapshot) modeStatus {
 		SwitchingTo:   snap.switchingTo,
 		Options:       snap.options,
 		ModelStates:   make(map[string]modeModelState),
+	}
+	if pr := p.switchProgress(snap); pr != nil {
+		st.SwitchingTargetModel = pr.targetModel
+		st.SwitchingPhase = pr.phase
+		since := pr.since
+		st.SwitchingSince = &since
+		elapsed := roundSeconds(pr.elapsedSeconds)
+		st.SwitchingElapsedSeconds = &elapsed
+		phaseElapsed := roundSeconds(pr.phaseSeconds)
+		st.SwitchingPhaseSeconds = &phaseElapsed
+		st.ETASeconds = pr.etaSeconds
+		st.WakeBenchmark = pr.benchmark
 	}
 	seenModels := map[string]bool{}
 	for _, modelID := range snap.options {
@@ -642,6 +800,7 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 	if me := p.modes[snap.name]; me != nil {
 		me.switching = true
 		me.switchingTo = selectedOption
+		me.switchingSince = time.Now().UTC()
 	}
 	p.modeMu.Unlock()
 	defer func() {
@@ -649,6 +808,7 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 		if me := p.modes[snap.name]; me != nil {
 			me.switching = false
 			me.switchingTo = ""
+			me.switchingSince = time.Time{}
 		}
 		p.modeMu.Unlock()
 	}()
@@ -707,6 +867,7 @@ func (p *Proxy) handleModeSet(w http.ResponseWriter, r *http.Request) {
 		me.activeOption = selectedOption
 		me.switching = false
 		me.switchingTo = ""
+		me.switchingSince = time.Time{}
 	}
 	p.modeMu.Unlock()
 

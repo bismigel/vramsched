@@ -373,3 +373,128 @@ func TestProxyModeGuardsOffKeepWarmStateFileAndDefaults(t *testing.T) {
 	}
 	_ = lastBody
 }
+
+func TestProxyModeSwitchingProgressAndETA(t *testing.T) {
+	qwen := newMockDriver(t, "qwen-model", driver.MockOptions{WakeDelay: 150 * time.Millisecond})
+	glimmer := newMockDriver(t, "glimmer-model", driver.MockOptions{WakeDelay: 150 * time.Millisecond})
+	mgr, _, srv := newProxyHarness(t, Options{
+		Modes: []ModeDef{{
+			Name: "a4500", Alias: "local-a4500", Default: "qwen",
+			Options: map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+		}},
+	},
+		manager.ModelOptions{Driver: qwen, IdleTTL: time.Minute, StartupTimeout: 2 * time.Second},
+		manager.ModelOptions{Driver: glimmer, IdleTTL: time.Minute, StartupTimeout: 2 * time.Second},
+	)
+
+	runSwitch := func(option string) chan int {
+		done := make(chan int, 1)
+		go func() {
+			resp, err := http.Post(srv.URL+"/api/v1/modes/a4500", "application/json", strings.NewReader(`{"option":"`+option+`"}`))
+			if err != nil {
+				done <- 0
+				return
+			}
+			resp.Body.Close()
+			done <- resp.StatusCode
+		}()
+		return done
+	}
+	waitSwitching := func() modeStatus {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := http.Get(srv.URL + "/api/v1/modes/a4500")
+			if err == nil {
+				var st modeStatus
+				_ = json.NewDecoder(resp.Body).Decode(&st)
+				resp.Body.Close()
+				if st.Switching && st.SwitchingElapsedSeconds != nil {
+					return st
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("mode never reported switching with progress")
+		return modeStatus{}
+	}
+	chatDuringSwitch := func() (int, string, map[string]any) {
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"local-a4500","messages":[]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Error struct {
+				Message string         `json:"message"`
+				Code    string         `json:"code"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return resp.StatusCode, body.Error.Message, body.Error.Details
+	}
+
+	// First switch: glimmer has no benchmark yet, so progress has elapsed/phase
+	// but no ETA.
+	done := runSwitch("glimmer")
+	st := waitSwitching()
+	if st.SwitchingTo != "glimmer" || st.SwitchingTargetModel != "glimmer-model" || st.SwitchingPhase == "" {
+		t.Fatalf("switching status = %+v", st)
+	}
+	if *st.SwitchingElapsedSeconds < 0 || st.SwitchingPhaseSeconds == nil {
+		t.Fatalf("switching elapsed fields = %+v", st)
+	}
+	status, msg, details := chatDuringSwitch()
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("chat during switch status = %d, want 503", status)
+	}
+	if details["mode_switching"] != nil {
+		t.Fatalf("unexpected details shape: %+v", details)
+	}
+	if details["mode"] != "a4500" || details["switching_to"] != "glimmer" || details["target_model"] != "glimmer-model" {
+		t.Fatalf("progress details = %+v", details)
+	}
+	if _, ok := details["elapsed_seconds"]; !ok {
+		t.Fatalf("details missing elapsed_seconds: %+v", details)
+	}
+	if _, ok := details["phase"]; !ok {
+		t.Fatalf("details missing phase: %+v", details)
+	}
+	if _, ok := details["eta_seconds"]; ok {
+		t.Fatalf("unexpected eta before any benchmark: %+v", details)
+	}
+	if !strings.Contains(msg, "phase=") || !strings.Contains(msg, "elapsed=") || !strings.Contains(msg, "glimmer-model") {
+		t.Fatalf("switch message = %q", msg)
+	}
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("first switch status = %d, want 200", code)
+	}
+	bmSnap, _ := mgr.ModelSnapshot("glimmer-model")
+	if bmSnap.WakeBenchmark == nil || bmSnap.WakeBenchmark.Samples == 0 {
+		t.Fatalf("glimmer wake benchmark not recorded: %+v", bmSnap.WakeBenchmark)
+	}
+
+	// Switch to qwen and back to glimmer so glimmer has a benchmark; the next
+	// switch to glimmer must include an ETA derived from it.
+	if code := <-runSwitch("qwen"); code != http.StatusOK {
+		t.Fatalf("switch to qwen status = %d, want 200", code)
+	}
+	done = runSwitch("glimmer")
+	waitSwitching()
+	status, _, details = chatDuringSwitch()
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("chat during second switch status = %d, want 503", status)
+	}
+	eta, ok := details["eta_seconds"].(float64)
+	if !ok || eta < 0 {
+		t.Fatalf("details missing eta_seconds after benchmark: %+v", details)
+	}
+	bench, ok := details["benchmark"].(map[string]any)
+	if !ok || bench["samples"] == nil || bench["average_seconds"] == nil {
+		t.Fatalf("details missing benchmark: %+v", details)
+	}
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("second switch to glimmer status = %d, want 200", code)
+	}
+}

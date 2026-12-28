@@ -340,20 +340,26 @@ func writeJSONError(w http.ResponseWriter, status int, message, typ string) {
 }
 
 func writeAPIError(w http.ResponseWriter, status int, message, typ, code, retryAfter string) {
+	writeAPIErrorDetails(w, status, message, typ, code, retryAfter, nil)
+}
+
+func writeAPIErrorDetails(w http.ResponseWriter, status int, message, typ, code, retryAfter string, details map[string]any) {
 	if code == "" {
 		code = typ
 	}
 	if retryAfter != "" {
 		w.Header().Set("Retry-After", retryAfter)
 	}
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"message": message,
-			"type":    typ,
-			"code":    code,
-			"param":   nil,
-		},
-	})
+	errObj := map[string]any{
+		"message": message,
+		"type":    typ,
+		"code":    code,
+		"param":   nil,
+	}
+	if len(details) > 0 {
+		errObj["details"] = details
+	}
+	writeJSON(w, status, map[string]any{"error": errObj})
 }
 
 func (p *Proxy) registerClusterRoutes(mux *http.ServeMux) {

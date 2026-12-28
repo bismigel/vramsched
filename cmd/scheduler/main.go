@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +25,11 @@ import (
 	"github.com/bismigel/vramsched/internal/config"
 	"github.com/bismigel/vramsched/internal/doctor"
 	"github.com/bismigel/vramsched/internal/obs"
+	"github.com/bismigel/vramsched/internal/telemetry"
 )
+
+var version = "dev"
+var commit = "none"
 
 type exitError struct {
 	code int
@@ -59,6 +65,11 @@ func run(args []string) error {
 		return &exitError{code: 2, err: errors.New("subcommand required")}
 	}
 	switch args[0] {
+	case "version", "--version", "-v":
+		fmt.Fprintln(os.Stdout, versionString())
+		return nil
+	case "init":
+		return runInit(args[1:])
 	case "serve":
 		return runServe(args[1:])
 	case "doctor":
@@ -84,7 +95,10 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `vramsched - VRAM-aware local LLM scheduler and model-swapping gateway
 
 Usage:
+  vramsched version
+  vramsched init   [-o config.yaml] [--force]
   vramsched serve  --config config.yaml [--log-level info]
+  vramsched serve  --demo [--log-level info]
   vramsched doctor --config config.yaml
   vramsched status [--scheduler http://127.0.0.1:8080] [--token TOKEN]
   vramsched model  [--scheduler URL] [--token TOKEN] [--level 1|2] <wake|sleep|unload> <model-name>
@@ -108,17 +122,32 @@ func newLogger(levelText string) (*slog.Logger, error) {
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	configPath := fs.String("config", "config.example.yaml", "path to YAML configuration")
+	demo := fs.Bool("demo", false, "run the built-in two-model demo without a config file")
 	logLevel := fs.String("log-level", "info", "log level (debug, info, warn, error)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	configSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configSet = true
+		}
+	})
+	if *demo && configSet {
+		return &exitError{code: 2, err: errors.New("--demo and --config are mutually exclusive")}
 	}
 	logger, err := newLogger(*logLevel)
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		return err
+	var cfg *config.Config
+	if *demo {
+		cfg = config.DemoConfig()
+	} else {
+		cfg, err = config.Load(*configPath)
+		if err != nil {
+			return err
+		}
 	}
 
 	baseCtx := context.Background()
@@ -161,6 +190,10 @@ func runServe(args []string) error {
 		errCh <- nil
 	}()
 
+	if *demo {
+		printDemoBanner(os.Stdout, cfg)
+	}
+
 	names := application.Manager.ModelIDs()
 	logger.Info("starting vramsched",
 		"listen_addr", cfg.Server.ListenAddr,
@@ -192,6 +225,124 @@ func runServe(args []string) error {
 		logger.Error("application close failed", "error", err)
 	}
 	return <-errCh
+}
+
+func versionString() string {
+	return fmt.Sprintf("vramsched %s (%s) %s", version, commit, runtime.Version())
+}
+
+func displayBaseURL(listenAddr string) string {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "http://" + listenAddr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+
+func printDemoBanner(w io.Writer, cfg *config.Config) {
+	base := displayBaseURL(cfg.Server.ListenAddr)
+	names := make([]string, 0, len(cfg.Models))
+	for _, m := range cfg.Models {
+		names = append(names, m.Name)
+	}
+	modelName := "demo-small"
+	if len(names) > 0 {
+		modelName = names[0]
+	}
+	fmt.Fprintf(w, "vramsched demo mode: %d mock models (%s), mode \"demo\" (alias local-demo)\n", len(names), strings.Join(names, ", "))
+	fmt.Fprintf(w, "  UI:      %s/ui\n", base)
+	fmt.Fprintf(w, "  Status:  %s/status\n", base)
+	fmt.Fprintf(w, "  Try:     curl -N %s/v1/chat/completions -H 'Content-Type: application/json' \\\n", base)
+	fmt.Fprintf(w, "             -d '{\"model\":\"%s\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'\n", modelName)
+}
+
+func runInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	var output string
+	fs.StringVar(&output, "o", "", "output path (default config.yaml)")
+	fs.StringVar(&output, "output", "", "output path (default config.yaml)")
+	force := fs.Bool("force", false, "overwrite an existing output file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if output == "" {
+		output = "config.yaml"
+	}
+	if err := checkInitOverwrite(output, *force); err != nil {
+		return err
+	}
+
+	probe := config.ProbeResult{}
+	collector := telemetry.NewCollector(telemetry.Options{GPU: "auto"})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	snap, err := collector.Collect(ctx)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: hardware probe failed: %v; continuing in GPU-less mode\n", err)
+	} else {
+		probe.MemAvailableMB = snap.MemAvailableMB
+		probe.MemTotalMB = snap.MemTotalMB
+		for _, g := range snap.GPUs {
+			probe.GPUs = append(probe.GPUs, config.GPUInfo{Index: g.Index, Name: g.Name, TotalMB: g.VRAMTotalMB})
+		}
+	}
+
+	data, err := config.Generate(probe)
+	if err != nil {
+		return fmt.Errorf("generate config: %w", err)
+	}
+	if _, err := config.Parse(data); err != nil {
+		return fmt.Errorf("generated config failed validation: %w", err)
+	}
+	if err := os.WriteFile(output, data, 0644); err != nil {
+		return err
+	}
+	printInitSummary(os.Stdout, probe, output)
+	return nil
+}
+
+func checkInitOverwrite(path string, force bool) error {
+	_, err := os.Stat(path)
+	if err == nil {
+		if force {
+			return nil
+		}
+		return &exitError{code: 1, err: fmt.Errorf("%s already exists; use --force to overwrite", path)}
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func printInitSummary(w io.Writer, probe config.ProbeResult, output string) {
+	if len(probe.GPUs) == 0 {
+		fmt.Fprintln(w, "No GPUs detected (GPU-less mode).")
+	} else {
+		fmt.Fprintf(w, "Detected %d GPU(s):\n", len(probe.GPUs))
+		for _, g := range probe.GPUs {
+			name := g.Name
+			if name == "" {
+				name = "GPU"
+			}
+			fmt.Fprintf(w, "  [%d] %-18s %d MB total → mock-gpu%d budget %d MB\n",
+				g.Index, name, g.TotalMB, g.Index, config.BudgetMB(g.TotalMB))
+		}
+	}
+	fmt.Fprintf(w, "  Host RAM: MemAvailable %d MB / %d MB\n", probe.MemAvailableMB, probe.MemTotalMB)
+	modelCount := len(probe.GPUs)
+	if modelCount == 0 {
+		modelCount = 1
+	}
+	word := "models"
+	if modelCount == 1 {
+		word = "model"
+	}
+	fmt.Fprintf(w, "Wrote %s (%d mock %s, commented engine examples). Next: vramsched doctor --config %s\n",
+		output, modelCount, word, output)
 }
 
 func runDoctor(args []string) error {

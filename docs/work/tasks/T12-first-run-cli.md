@@ -69,8 +69,8 @@ reports the installed build.
 ## Acceptance
 - proof: `export PATH=/nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0/bin:$PATH && go build ./... && go vet ./... && go test -race ./...`
 - proof: `export PATH=/nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0/bin:$PATH && go test -race ./internal/config -run 'TestDemoConfig|TestGenerate' -v && go test -race ./cmd/scheduler -v`
-- proof: `go build -o /tmp/vramsched-t12 ./cmd/scheduler && /tmp/vramsched-t12 version && { /tmp/vramsched-t12 serve --demo --config x.yaml; test $? -eq 2; }`
-  (a built binary, not `go run` — go run remaps child exit codes)
+- proof: `export PATH=/nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0/bin:$PATH && go build -o /tmp/vramsched-t12 ./cmd/scheduler && /tmp/vramsched-t12 version && { /tmp/vramsched-t12 serve --demo --config x.yaml; test $? -eq 2; }`
+  (a built binary, not `go run` — go run remaps child exit codes; gcc PATH needed for cgo)
 - Tests: DemoConfig passes validation + exact field values; Generate with a stubbed CommandRunner (2 NVIDIA GPUs
   via CSV) → config.Load succeeds, budgets/index correct; GPU-less path; overwrite guard (function-level);
   init output round-trips. main_test.go: version output, --demo/--config exclusion exit 2.

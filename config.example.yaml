@@ -7,6 +7,8 @@ server:
   shutdown_timeout: 15s
   max_json_body_mb: 32
   max_multipart_body_mb: 256
+  # SSE comment keepalive interval while a streaming model wakes (0s disables).
+  sse_keepalive_interval: 5s
   # Optional bearer auth; values are environment variable names (never literals).
   auth:
     api_keys_env: ""
@@ -59,6 +61,23 @@ cluster:
   heartbeat_interval: 10s
   node_ttl: 30s
   auth_token_env: ""
+
+# Reusable partial model definitions; reference one from a model with
+# `template: <name>`. Model fields win, maps merge, non-empty slices replace.
+templates:
+  llama-cuda-pod:
+    idle_ttl: 10m
+    startup_timeout: 3m
+    k8s_pod:
+      namespace: default
+      runtime_class: nvidia
+      node_name: gpu-node-1
+      labels:
+        app: vramsched
+      volume_mounts:
+        - name: models
+          pvc_name: model-store
+          mount_path: /models
 
 models:
   - name: qwen2.5-7b-instruct
@@ -117,6 +136,14 @@ models:
     vram_mb: 4096
     node_selector:
       gpu.vendor: nvidia
+
+  - name: qwen2.5-7b-cuda-pod
+    engine: k8s_pod
+    template: llama-cuda-pod
+    vram_mb: 16384
+    gpu: "0"
+    k8s_pod:
+      image: ghcr.io/ggml-org/llama.cpp:server-cuda
 
 # Optional mutually exclusive model modes (a stable alias resolves to the
 # active option; switching evicts the other option's model and wakes the target).

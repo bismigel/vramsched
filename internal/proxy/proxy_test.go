@@ -397,9 +397,9 @@ func TestProxyLeaseAPIAndMetrics(t *testing.T) {
 func TestPeekJSONModelRewindsBody(t *testing.T) {
 	original := `{"model":"m1","input":"hello"}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(original))
-	model, err := PeekJSONModel(req)
-	if err != nil || model != "m1" {
-		t.Fatalf("model=%q err=%v", model, err)
+	model, stream, err := PeekJSONModel(req)
+	if err != nil || model != "m1" || stream {
+		t.Fatalf("model=%q stream=%v err=%v", model, stream, err)
 	}
 	rewound, err := io.ReadAll(req.Body)
 	if err != nil {

@@ -47,33 +47,35 @@ type Options struct {
 	CentralOnly           bool
 	Auth                  AuthOptions
 	MetricsPath           string
+	SSEKeepaliveInterval  time.Duration
 }
 
 // Proxy serves the OpenAI-compatible gateway, status, telemetry, metrics, and
 // GPU lease APIs.
 type Proxy struct {
-	manager          *manager.Manager
-	leases           *lease.Manager
-	registry         *cluster.Registry
-	telemetry        telemetry.Collector
-	metrics          *obs.Metrics
-	logger           *slog.Logger
-	modelSelector    map[string]map[string]string
-	modelVRAM        map[string]int64
-	modelAliases     map[string]string
-	modelUpstream    map[string]string
-	modelGPU         map[string]string
-	modelPinned      map[string]bool
-	modelAPIKey      map[string]string
-	modelDefaults    map[string]map[string]any
-	safetyMarginMB   int64
-	maxJSONBody      int64
-	maxMultipartBody int64
-	centralOnly      bool
-	auth             AuthOptions
-	metricsPath      string
-	transport        http.RoundTripper
-	client           *http.Client
+	manager              *manager.Manager
+	leases               *lease.Manager
+	registry             *cluster.Registry
+	telemetry            telemetry.Collector
+	metrics              *obs.Metrics
+	logger               *slog.Logger
+	modelSelector        map[string]map[string]string
+	modelVRAM            map[string]int64
+	modelAliases         map[string]string
+	modelUpstream        map[string]string
+	modelGPU             map[string]string
+	modelPinned          map[string]bool
+	modelAPIKey          map[string]string
+	modelDefaults        map[string]map[string]any
+	safetyMarginMB       int64
+	maxJSONBody          int64
+	maxMultipartBody     int64
+	centralOnly          bool
+	auth                 AuthOptions
+	metricsPath          string
+	sseKeepaliveInterval time.Duration
+	transport            http.RoundTripper
+	client               *http.Client
 
 	remoteMu       sync.Mutex
 	remoteInFlight map[string]int
@@ -119,34 +121,35 @@ func New(opts Options) *Proxy {
 	transport.ResponseHeaderTimeout = 0 // long TTFT / SSE streams must not time out
 
 	p := &Proxy{
-		metricsPath:      metricsPath,
-		manager:          opts.Manager,
-		leases:           opts.Leases,
-		registry:         opts.Registry,
-		telemetry:        opts.Telemetry,
-		metrics:          opts.Metrics,
-		logger:           logger,
-		modelSelector:    opts.ModelSelector,
-		modelVRAM:        opts.ModelVRAM,
-		modelAliases:     opts.ModelAliases,
-		modelUpstream:    opts.ModelUpstream,
-		modelGPU:         opts.ModelGPU,
-		modelPinned:      opts.ModelPinned,
-		modelAPIKey:      opts.ModelAPIKey,
-		modelDefaults:    opts.ModelDefaultParams,
-		safetyMarginMB:   opts.SafetyMarginMB,
-		maxJSONBody:      maxJSON,
-		maxMultipartBody: maxMultipart,
-		centralOnly:      opts.CentralOnly,
-		auth:             opts.Auth,
-		transport:        transport,
-		client:           &http.Client{Transport: transport, Timeout: 5 * time.Minute},
-		remoteInFlight:   make(map[string]int),
-		remoteLeases:     make(map[string]remoteLeaseRef),
-		modes:            make(map[string]*modeEntry),
-		modeIdentifiers:  make(map[string]string),
-		modelToMode:      make(map[string]string),
-		modeStateFile:    opts.ModeStateFile,
+		metricsPath:          metricsPath,
+		sseKeepaliveInterval: opts.SSEKeepaliveInterval,
+		manager:              opts.Manager,
+		leases:               opts.Leases,
+		registry:             opts.Registry,
+		telemetry:            opts.Telemetry,
+		metrics:              opts.Metrics,
+		logger:               logger,
+		modelSelector:        opts.ModelSelector,
+		modelVRAM:            opts.ModelVRAM,
+		modelAliases:         opts.ModelAliases,
+		modelUpstream:        opts.ModelUpstream,
+		modelGPU:             opts.ModelGPU,
+		modelPinned:          opts.ModelPinned,
+		modelAPIKey:          opts.ModelAPIKey,
+		modelDefaults:        opts.ModelDefaultParams,
+		safetyMarginMB:       opts.SafetyMarginMB,
+		maxJSONBody:          maxJSON,
+		maxMultipartBody:     maxMultipart,
+		centralOnly:          opts.CentralOnly,
+		auth:                 opts.Auth,
+		transport:            transport,
+		client:               &http.Client{Transport: transport, Timeout: 5 * time.Minute},
+		remoteInFlight:       make(map[string]int),
+		remoteLeases:         make(map[string]remoteLeaseRef),
+		modes:                make(map[string]*modeEntry),
+		modeIdentifiers:      make(map[string]string),
+		modelToMode:          make(map[string]string),
+		modeStateFile:        opts.ModeStateFile,
 	}
 	p.initModes(opts.Modes)
 	return p
@@ -439,6 +442,7 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 
 	var (
 		model   string
+		stream  bool
 		err     error
 		cleanup = func() {}
 	)
@@ -446,7 +450,7 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 	if isMultipart {
 		model, cleanup, err = PeekMultipartModelWithLimit(r, p.maxMultipartBody)
 	} else {
-		model, err = PeekJSONModelWithLimit(r, p.maxJSONBody)
+		model, stream, err = PeekJSONModelWithLimit(r, p.maxJSONBody)
 	}
 	defer cleanup()
 	if err != nil {
@@ -496,6 +500,10 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Local model: acquire through the FSM/admission controller.
 	if p.manager.HasModel(canonical) {
+		if p.shouldCommitSSE(r, stream, canonical) {
+			p.handleCommittedSSE(w, r, model, canonical, pri, holder)
+			return
+		}
 		endpoint, err := p.manager.Acquire(r.Context(), canonical, pri)
 		if err != nil {
 			p.writeAcquireError(w, r, canonical, err)
@@ -617,22 +625,11 @@ func (p *Proxy) writeProxyError(w http.ResponseWriter, err error) {
 
 func (p *Proxy) writeAcquireError(w http.ResponseWriter, r *http.Request, model string, err error) {
 	p.logger.Warn("model acquire failed", "model", model, "error", err)
-	switch {
-	case errors.Is(err, manager.ErrModelNotFound):
-		writeJSONError(w, http.StatusNotFound, "model \""+model+"\" not found", "model_not_found")
-	case errors.Is(err, manager.ErrQueueFull):
-		writeAPIError(w, http.StatusTooManyRequests, "model queue is full: "+err.Error(), "rate_limit_error", "rate_limit_exceeded", "5")
-	case errors.Is(err, scheduler.ErrInsufficientVRAM), errors.Is(err, scheduler.ErrInsufficientRAM):
-		writeAPIError(w, http.StatusServiceUnavailable, "model unavailable: "+err.Error(), "service_unavailable", "insufficient_capacity", "")
-	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
-		writeJSONError(w, http.StatusGatewayTimeout, "model wake timed out: "+err.Error(), "timeout")
-	case errors.Is(r.Context().Err(), context.Canceled):
-		writeJSONError(w, http.StatusServiceUnavailable, "request cancelled", "cancelled")
-	case errors.Is(err, context.DeadlineExceeded):
-		writeJSONError(w, http.StatusGatewayTimeout, "model wake timed out: "+err.Error(), "timeout")
-	default:
-		writeJSONError(w, http.StatusServiceUnavailable, "model unavailable: "+err.Error(), "service_unavailable")
+	info := acquireErrorInfo(r.Context(), err)
+	if errors.Is(err, manager.ErrModelNotFound) {
+		info.Message = "model \"" + model + "\" not found"
 	}
+	writeAPIErrorDetails(w, info.Status, info.Message, info.Type, info.Code, info.RetryAfter, info.Details)
 }
 
 type trackingResponseWriter struct {

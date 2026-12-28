@@ -27,7 +27,7 @@ checksum:
 release:
   github:
     owner: bismigel
-    repo: vramsched
+    name: vramsched
 
 changelog:
   use: github

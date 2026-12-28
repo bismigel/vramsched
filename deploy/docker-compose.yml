@@ -1,0 +1,24 @@
+services:
+  vramsched:
+    image: ghcr.io/bismigel/vramsched:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config.yaml:/etc/vramsched/config.yaml:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/vramsched", "status", "--scheduler", "http://127.0.0.1:8080"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    # NVIDIA GPU reservation (uncomment on GPU hosts with nvidia-container-toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    # Demo override (uncomment and remove the config volume above):
+    # command: ["serve", "--demo"]

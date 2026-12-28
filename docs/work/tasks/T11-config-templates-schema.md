@@ -1,7 +1,7 @@
 ---
 id: T11
 title: Config schema — templates, demo flag, SSE keepalive interval
-status: draft
+status: ready
 depends: none
 delegation: worker
 wave: 1

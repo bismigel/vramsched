@@ -7,7 +7,8 @@ server:
   shutdown_timeout: 15s
   max_json_body_mb: 32
   max_multipart_body_mb: 256
-  # SSE comment keepalive interval while a streaming model wakes (0s disables).
+  # SSE comment keepalive interval while a streaming model wakes (default 5s;
+  # 0s disables and restores legacy blocking). See docs/config-reference.md.
   sse_keepalive_interval: 5s
   # Optional bearer auth; values are environment variable names (never literals).
   auth:

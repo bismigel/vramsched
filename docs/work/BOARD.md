@@ -31,29 +31,29 @@ blueprint `floorplan/` (not committed). Base: `origin/main`; everything lands vi
 ### Wave 3 — parallel
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T16 | OpenAI error details naming blockers | worker | T13 T15 | draft | [T16](tasks/T16-error-details.md) |
-| T17 | status --watch | worker | T12 | draft | [T17](tasks/T17-status-watch.md) |
+| T16 | OpenAI error details naming blockers (PR #40, merged) | worker | T13 T15 | done | [T16](tasks/T16-error-details.md) |
+| T17 | status --watch (PR #41, merged) | worker | T12 | done | [T17](tasks/T17-status-watch.md) |
 | T19 | Reload diff library (PR #36, merged) | worker | T11 | done | [T19](tasks/T19-reload-diff.md) |
 
 ### Wave 4
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T18 | Embedded /ui dashboard (visual) | worker | T15 T16 | draft | [T18](tasks/T18-embedded-ui.md) |
+| T18 | Embedded /ui dashboard (PR #42, merged; browser-verified) | worker | T15 T16 | done | [T18](tasks/T18-embedded-ui.md) |
 
 ### Wave 5
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T20 | Hot reload core: manager ApplyReload + app orchestration | split | T19 T18 | draft | [T20](tasks/T20-hot-reload.md) |
+| T20 | Hot reload core (PR #43, merged) | split | T19 T18 | done | [T20](tasks/T20-hot-reload.md) |
 
 ### Wave 6
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T23 | Hot reload surface: endpoint, map swap, modes, SIGHUP | split | T20 T17 T16 | draft | [T23](tasks/T23-reload-surface.md) |
+| T23 | Hot reload surface (PR #44, merged) | split | T20 T17 T16 | done | [T23](tasks/T23-reload-surface.md) |
 
 ### Wave 7
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T21 | README split + docs/ deep dives | worker | T11–T20 T23 | draft | [T21](tasks/T21-readme-docs.md) |
+| T21 | README split + docs/ (PR #45, merged) | worker | T11–T20 T23 | done | [T21](tasks/T21-readme-docs.md) |
 | T22 | Final prove + v0.3.0 release | orchestrator | T21 | draft | [T22](tasks/T22-final-release.md) |
 
 ### Dependency graph

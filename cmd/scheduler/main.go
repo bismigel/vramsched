@@ -172,9 +172,14 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	application.SetReloadSource(*configPath, cfg.Demo)
 
 	ctx, stop := signal.NotifyContext(baseCtx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+	go handleSIGHUPReloads(ctx, sighup, application, logger)
 	application.Start(ctx)
 
 	srv := &http.Server{
@@ -226,6 +231,42 @@ func runServe(args []string) error {
 		logger.Error("application close failed", "error", err)
 	}
 	return <-errCh
+}
+
+type reloader interface {
+	Reload(context.Context) (*app.ReloadResult, error)
+}
+
+// handleSIGHUPReloads runs the SIGHUP reload loop on a dedicated signal
+// channel. SIGHUP never shuts the daemon down; it reloads the startup config
+// and logs either the summary or the named conflicts from a background context.
+func handleSIGHUPReloads(ctx context.Context, ch <-chan os.Signal, r reloader, logger *slog.Logger) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+			res, err := r.Reload(context.Background())
+			if err != nil {
+				var conflicts *app.ErrReloadConflicts
+				if errors.As(err, &conflicts) {
+					logger.Warn("config reload rejected", "error", err, "conflicts", conflicts.Conflicts)
+				} else {
+					logger.Warn("config reload rejected", "error", err)
+				}
+				continue
+			}
+			if res == nil {
+				res = &app.ReloadResult{Reloaded: true}
+			}
+			logger.Info("config reloaded",
+				"added", res.Added,
+				"removed", res.Removed,
+				"updated", res.Updated,
+				"unchanged", res.Unchanged,
+			)
+		}
+	}
 }
 
 func versionString() string {

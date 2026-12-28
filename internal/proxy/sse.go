@@ -182,7 +182,7 @@ func (p *Proxy) writeSSEError(w http.ResponseWriter, info acquireErrInfo) {
 // handleCommittedSSE commits 200 text/event-stream, streams keepalive comment
 // frames while Acquire runs, and then either streams the upstream response or
 // emits a terminal SSE error frame.
-func (p *Proxy) handleCommittedSSE(w http.ResponseWriter, r *http.Request, requested, canonical string, pri manager.Priority, holder string) {
+func (p *Proxy) handleCommittedSSE(w http.ResponseWriter, r *http.Request, requested, canonical string, pri manager.Priority, holder string, cm *configMaps) {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
 	h.Set("Cache-Control", "no-cache")
@@ -259,7 +259,7 @@ func (p *Proxy) handleCommittedSSE(w http.ResponseWriter, r *http.Request, reque
 		"model", canonical, "requested_model", requested, "priority", pri.String(), "holder", holder,
 		"endpoint", res.endpoint, "trace_id", obs.TraceID(r.Context()))
 
-	req, err := p.buildSSEUpstreamRequest(r, res.endpoint, p.modelAPIKey[canonical])
+	req, err := p.buildSSEUpstreamRequest(r, res.endpoint, cm.modelAPIKey[canonical])
 	if err != nil {
 		p.logger.Warn("upstream sse request error", "endpoint", res.endpoint, "error", err)
 		p.writeSSEError(w, acquireErrInfo{

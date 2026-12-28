@@ -6,12 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bismigel/vramsched/internal/config"
 	"github.com/bismigel/vramsched/internal/driver"
 	"github.com/bismigel/vramsched/internal/manager"
 )
@@ -568,5 +570,204 @@ func TestErrorDetailsModeInactiveAndOff(t *testing.T) {
 		if len(env.Error.Details) != 1 || env.Error.Details["mode"] != "a4500" {
 			t.Fatalf("%s details = %#v", model, env.Error.Details)
 		}
+	}
+}
+
+func TestReloadModeReconcileAndStateFile(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "modes.json")
+	if err := os.WriteFile(stateFile, []byte(`{"a4500":"glimmer","oldmode":"off"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drivers := []*driver.MockDriver{
+		newMockDriver(t, "qwen-model", driver.MockOptions{}),
+		newMockDriver(t, "glimmer-model", driver.MockOptions{}),
+		newMockDriver(t, "fresh-model", driver.MockOptions{}),
+		newMockDriver(t, "one-model", driver.MockOptions{}),
+		newMockDriver(t, "two-model", driver.MockOptions{}),
+		newMockDriver(t, "old-model", driver.MockOptions{}),
+	}
+	modelOpts := make([]manager.ModelOptions, 0, len(drivers))
+	for _, d := range drivers {
+		modelOpts = append(modelOpts, manager.ModelOptions{Driver: d, IdleTTL: time.Minute, StartupTimeout: time.Second})
+	}
+	_, p, _ := newProxyHarness(t, Options{
+		ModeStateFile: stateFile,
+		Modes: []ModeDef{
+			{
+				Name: "a4500", Alias: "local-a4500", Default: "qwen",
+				Options:  map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+				KeepWarm: true,
+			},
+			{
+				Name: "oldmode", Alias: "old-alias", Default: "old",
+				Options: map[string]string{"old": "old-model"},
+			},
+		},
+	}, modelOpts...)
+
+	snap, ok := p.lookupMode("a4500")
+	if !ok || snap.activeOption != "glimmer" {
+		t.Fatalf("initial a4500 = %+v, want active glimmer", snap)
+	}
+	if p.Switching("a4500") {
+		t.Fatal("fresh mode should not be switching")
+	}
+	if got := p.ActiveOption("a4500"); got != "glimmer" {
+		t.Fatalf("ActiveOption(a4500) = %q, want glimmer", got)
+	}
+	if got := p.ActiveOption("oldmode"); got != modeOptionOff {
+		t.Fatalf("ActiveOption(oldmode) = %q, want off", got)
+	}
+
+	falseVal, trueVal := false, true
+	newCfg := &config.Config{
+		Models: []config.ModelConfig{
+			{Name: "qwen-model", Engine: config.EngineMock},
+			{Name: "glimmer-model", Engine: config.EngineMock},
+			{Name: "fresh-model", Engine: config.EngineMock},
+			{Name: "one-model", Engine: config.EngineMock},
+			{Name: "two-model", Engine: config.EngineMock, Aliases: []string{"chat"}},
+		},
+		Modes: map[string]config.ModeConfig{
+			"a4500": {
+				Alias: "local-renamed", Default: "qwen",
+				Options:  map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model", "fresh": "fresh-model"},
+				KeepWarm: &falseVal,
+				AutoWake: &trueVal,
+			},
+			"newmode": {
+				Default:  "two",
+				Options:  map[string]string{"one": "one-model", "two": "two-model"},
+				AutoWake: &trueVal,
+			},
+		},
+	}
+	if err := p.ApplyConfig(newCfg, &config.Plan{}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	snap, ok = p.lookupMode("a4500")
+	if !ok {
+		t.Fatal("a4500 missing after reload")
+	}
+	if snap.activeOption != "glimmer" {
+		t.Fatalf("active option = %q, want preserved glimmer", snap.activeOption)
+	}
+	if snap.alias != "local-renamed" || snap.defaultOption != "qwen" || snap.keepWarm || !snap.autoWake {
+		t.Fatalf("a4500 updated fields = %+v", snap)
+	}
+	if _, has := snap.options["fresh"]; !has || len(snap.options) != 3 {
+		t.Fatalf("a4500 options = %+v, want fresh added", snap.options)
+	}
+	if _, ok := p.lookupMode("local-a4500"); ok {
+		t.Fatal("removed alias local-a4500 still resolves")
+	}
+	if _, ok := p.lookupMode("local-renamed"); !ok {
+		t.Fatal("new alias local-renamed does not resolve")
+	}
+
+	newMode, ok := p.lookupMode("newmode")
+	if !ok {
+		t.Fatal("newmode missing after reload")
+	}
+	if newMode.activeOption != "two" || newMode.alias != "newmode" || newMode.defaultOption != "two" || !newMode.autoWake {
+		t.Fatalf("newmode = %+v", newMode)
+	}
+	if _, ok := p.lookupMode("oldmode"); ok {
+		t.Fatal("removed mode oldmode still resolves")
+	}
+	if _, ok := p.lookupMode("old-alias"); ok {
+		t.Fatal("removed mode alias old-alias still resolves")
+	}
+
+	p.modeMu.RLock()
+	if _, exists := p.modelToMode["old-model"]; exists {
+		t.Errorf("removed mode model still in modelToMode: %v", p.modelToMode)
+	}
+	if p.modelToMode["fresh-model"] != "a4500" || p.modelToMode["two-model"] != "newmode" {
+		t.Errorf("modelToMode not rebuilt: %v", p.modelToMode)
+	}
+	p.modeMu.RUnlock()
+
+	if cm := p.loadConfigMaps(); cm.modelAliases["chat"] != "two-model" {
+		t.Fatalf("config maps alias chat = %q, want two-model", cm.modelAliases["chat"])
+	}
+
+	// No auto-wake on reload: newly added mode's model stays Unloaded.
+	if ms, ok := p.manager.ModelSnapshot("two-model"); !ok || ms.State != driver.StateUnloaded {
+		t.Fatalf("new mode model state = %+v, want Unloaded (no auto-wake on reload)", ms)
+	}
+
+	data, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]string
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatalf("decode state file: %v", err)
+	}
+	if len(saved) != 2 || saved["a4500"] != "glimmer" || saved["newmode"] != "two" {
+		t.Fatalf("state file = %v, want full new map with surviving+new defaults", saved)
+	}
+	if _, exists := saved["oldmode"]; exists {
+		t.Fatalf("removed mode still in state file: %v", saved)
+	}
+}
+
+func TestReloadModeReconcileRejectsDefensiveSwitchingRace(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "modes.json")
+	if err := os.WriteFile(stateFile, []byte(`{"a4500":"qwen"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	qwen := newMockDriver(t, "qwen-model", driver.MockOptions{})
+	glimmer := newMockDriver(t, "glimmer-model", driver.MockOptions{})
+	_, p, _ := newProxyHarness(t, Options{
+		ModeStateFile: stateFile,
+		Modes: []ModeDef{{
+			Name: "a4500", Default: "qwen",
+			Options: map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+		}},
+	},
+		manager.ModelOptions{Driver: qwen, IdleTTL: time.Minute, StartupTimeout: time.Second},
+		manager.ModelOptions{Driver: glimmer, IdleTTL: time.Minute, StartupTimeout: time.Second},
+	)
+
+	p.modeMu.Lock()
+	p.modes["a4500"].switching = true
+	p.modes["a4500"].switchingTo = "glimmer"
+	p.modeMu.Unlock()
+	if !p.Switching("a4500") {
+		t.Fatal("Switching(a4500) = false, want true")
+	}
+
+	before, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCfg := &config.Config{
+		Models: []config.ModelConfig{
+			{Name: "qwen-model", Engine: config.EngineMock},
+			{Name: "glimmer-model", Engine: config.EngineMock},
+		},
+		Modes: map[string]config.ModeConfig{
+			"a4500": {
+				Default: "glimmer",
+				Options: map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+			},
+		},
+	}
+	if err := p.ApplyConfig(newCfg, &config.Plan{}); err == nil {
+		t.Fatal("ApplyConfig succeeded while a mode was switching, want defensive error")
+	}
+	snap, ok := p.lookupMode("a4500")
+	if !ok || snap.activeOption != "qwen" || snap.defaultOption != "qwen" {
+		t.Fatalf("mode mutated on rejected reconcile: %+v", snap)
+	}
+	after, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("state file rewritten on rejected reconcile: before=%q after=%q", before, after)
 	}
 }

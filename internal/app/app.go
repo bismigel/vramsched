@@ -351,6 +351,45 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		Handler:       p.Handler(),
 	}
 	a.cfg.Store(cfg)
+	a.SetModeState(p)
+	a.SetReloadHook(p.ApplyConfig)
+	p.SetReloader(proxy.ReloaderFunc(func(ctx context.Context) (*proxy.ReloadResult, error) {
+		res, err := a.Reload(ctx)
+		if err == nil {
+			if res == nil {
+				return &proxy.ReloadResult{Reloaded: true}, nil
+			}
+			return &proxy.ReloadResult{
+				Reloaded:  res.Reloaded,
+				Added:     res.Added,
+				Removed:   res.Removed,
+				Updated:   res.Updated,
+				Unchanged: res.Unchanged,
+			}, nil
+		}
+		re := &proxy.ReloadError{Status: http.StatusConflict, Code: "reload_conflict", Message: "config reload rejected"}
+		var invalid *ErrReloadInvalidConfig
+		var conflicts *ErrReloadConflicts
+		var drv *ErrReloadDriver
+		switch {
+		case errors.Is(err, ErrReloadInProgress):
+			re.Code = "reload_in_progress"
+		case errors.Is(err, ErrDemoConfig):
+			re.Code = "demo_config"
+		case errors.Is(err, ErrReloadUnavailable):
+			re.Code = "reload_unavailable"
+		case errors.As(err, &invalid):
+			re.Code = "reload_invalid_config"
+			re.Message = "config reload rejected: " + err.Error()
+		case errors.As(err, &conflicts):
+			re.Code = "reload_conflict"
+			re.Details = map[string]any{"conflicts": conflicts.Conflicts}
+		case errors.As(err, &drv):
+			re.Code = "reload_driver_error"
+			re.Message = "config reload rejected: " + err.Error()
+		}
+		return nil, re
+	}))
 	return a, nil
 }
 

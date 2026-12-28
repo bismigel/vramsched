@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bismigel/vramsched/internal/cluster"
+	"github.com/bismigel/vramsched/internal/config"
 	"github.com/bismigel/vramsched/internal/driver"
 	"github.com/bismigel/vramsched/internal/lease"
 	"github.com/bismigel/vramsched/internal/manager"
@@ -1451,4 +1452,102 @@ func TestErrorDetailsSSEErrorFrameCarriesDetails(t *testing.T) {
 		t.Fatalf("details.retry_after_seconds = %#v", e.Details["retry_after_seconds"])
 	}
 	<-firstDone
+}
+
+func TestReloadProxySwapsAliasesDuringSSEAndKeepsLease(t *testing.T) {
+	oldModel := newMockDriver(t, "old-model", driver.MockOptions{StreamTokenDelay: 60 * time.Millisecond})
+	newModel := newMockDriver(t, "new-model", driver.MockOptions{})
+	leases := lease.NewManager(nil, 5*time.Minute, time.Hour)
+	mgr, p, srv := newProxyHarness(t, Options{
+		Leases:        leases,
+		ModelAliases:  map[string]string{"chat": "old-model"},
+		ModelVRAM:     map[string]int64{"old-model": 1024, "new-model": 1024},
+		ModelUpstream: map[string]string{"old-model": "upstream-old", "new-model": "upstream-new"},
+	},
+		manager.ModelOptions{Driver: oldModel, IdleTTL: time.Minute, StartupTimeout: 2 * time.Second},
+		manager.ModelOptions{Driver: newModel, IdleTTL: time.Minute, StartupTimeout: 2 * time.Second},
+	)
+	held, err := leases.Create(context.Background(), lease.Request{VRAMMB: 256, Holder: "fictional-lease"})
+	if err != nil {
+		t.Fatalf("create lease: %v", err)
+	}
+
+	type sseResult struct {
+		status int
+		code   int
+		body   string
+		err    error
+	}
+	sseDone := make(chan sseResult, 1)
+	go func() {
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"chat","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			sseDone <- sseResult{err: err}
+			return
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		sseDone <- sseResult{status: resp.StatusCode, body: string(body), err: readErr}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		snap, ok := mgr.ModelSnapshot("old-model")
+		if ok && snap.InFlight > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("old-model never became in-flight")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	newCfg := &config.Config{Models: []config.ModelConfig{
+		{Name: "old-model", Engine: config.EngineMock, VramMB: 1024},
+		{Name: "new-model", Engine: config.EngineMock, VramMB: 1024, Aliases: []string{"chat"}, UpstreamModel: "upstream-new"},
+	}}
+	if err := p.ApplyConfig(newCfg, &config.Plan{}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	// The lease still exists and the old stream is undisturbed.
+	if _, ok := leases.Get(held.ID); !ok {
+		t.Fatalf("held lease %s disappeared across reload", held.ID)
+	}
+	select {
+	case res := <-sseDone:
+		if res.err != nil {
+			t.Fatalf("in-flight SSE request failed: %v", res.err)
+		}
+		if res.status != http.StatusOK || !strings.Contains(res.body, "[DONE]") {
+			t.Fatalf("in-flight SSE status=%d body=%q", res.status, res.body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight SSE stream did not complete")
+	}
+
+	// New requests through the swapped alias route to new-model and its upstream rewrite.
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"chat","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("post-reload request status=%d body=%s", resp.StatusCode, b)
+	}
+	var out struct {
+		Model string `json:"model"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Model != "upstream-new" {
+		t.Fatalf("post-reload request reached model %q, want upstream-new", out.Model)
+	}
+	if _, ok := leases.Get(held.ID); !ok {
+		t.Fatalf("lease %s disappeared after post-reload request", held.ID)
+	}
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/bismigel/vramsched/internal/lease"
 	"github.com/bismigel/vramsched/internal/manager"
 	"github.com/bismigel/vramsched/internal/obs"
+	"github.com/bismigel/vramsched/internal/proxy/ui"
 	"github.com/bismigel/vramsched/internal/scheduler"
 	"github.com/bismigel/vramsched/internal/telemetry"
 )
@@ -50,6 +51,7 @@ type Options struct {
 	MetricsPath           string
 	SSEKeepaliveInterval  time.Duration
 	MaxQueueDepth         int
+	Demo                  bool
 }
 
 // Proxy serves the OpenAI-compatible gateway, status, telemetry, metrics, and
@@ -77,6 +79,7 @@ type Proxy struct {
 	metricsPath          string
 	sseKeepaliveInterval time.Duration
 	maxQueueDepth        int
+	demo                 bool
 	transport            http.RoundTripper
 	client               *http.Client
 
@@ -154,6 +157,7 @@ func New(opts Options) *Proxy {
 		modeIdentifiers:      make(map[string]string),
 		modelToMode:          make(map[string]string),
 		modeStateFile:        opts.ModeStateFile,
+		demo:                 opts.Demo,
 	}
 	p.initModes(opts.Modes)
 	return p
@@ -197,6 +201,7 @@ func (p *Proxy) Handler() http.Handler {
 	p.registerClusterRoutes(mux)
 	p.registerAdminModelRoutes(mux)
 	p.registerModeRoutes(mux)
+	ui.RegisterRoutes(mux)
 	return obs.HTTPMiddleware(mux)
 }
 
@@ -237,6 +242,7 @@ type statusResponse struct {
 	LeaseCount     int                     `json:"lease_count"`
 	ReservedVRAMMB int64                   `json:"reserved_vram_mb"`
 	Nodes          []cluster.Node          `json:"nodes,omitempty"`
+	Demo           bool                    `json:"demo,omitempty"`
 }
 
 func (p *Proxy) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -244,6 +250,7 @@ func (p *Proxy) handleStatus(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	resp := statusResponse{
 		Models: p.manager.Snapshots(),
+		Demo:   p.demo,
 	}
 	if p.telemetry != nil {
 		if snap, err := p.telemetry.Collect(ctx); err == nil {

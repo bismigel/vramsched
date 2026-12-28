@@ -1,0 +1,769 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vramsched /ui</title>
+<style>
+  :root {
+    --ground:#f5f6f4; --surface:#fff; --ink:#111816; --muted:#59625f; --line:#dce0dd;
+    --accent:#0e6b57; --mark:#ffe58a; --ok:#178a4c; --warn:#b97d10; --sleep:#2b6cb0;
+    --off:#8a8f8d; --err:#c0392b; --bar:#e3e7e4;
+  }
+  [data-theme="dark"] {
+    --ground:#0e1412; --surface:#151d1a; --ink:#e8edea; --muted:#9aa6a1; --line:#26322e;
+    --accent:#3fb393; --mark:#f2d46b; --ok:#4cc38a; --warn:#e2b93b; --sleep:#63b3ed;
+    --off:#6b7370; --err:#fc8181; --bar:#1d2723;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground:#0e1412; --surface:#151d1a; --ink:#e8edea; --muted:#9aa6a1; --line:#26322e;
+      --accent:#3fb393; --mark:#f2d46b; --ok:#4cc38a; --warn:#e2b93b; --sleep:#63b3ed;
+      --off:#6b7370; --err:#fc8181; --bar:#1d2723;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--ground); color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    padding: 16px; overflow-x: hidden;
+  }
+  h1, h2, h3 { margin: 0; font-size: 15px; }
+  .layout { max-width: 1200px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  @media (min-width: 900px) {
+    .layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+    .layout > .card.wide { grid-column: 1 / -1; }
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px; min-width: 0;
+  }
+  .head { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }
+  .head-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; }
+  .brand { font-weight: 700; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+  .badge { background: var(--mark); color: #111; border-radius: 6px; padding: 1px 8px; font-size: 12px; font-weight: 700; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 4px; vertical-align: middle; }
+  .dot.paused { background: var(--off); }
+  .dot.stale { background: var(--err); }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px;
+    min-height: 40px; background: var(--surface); color: var(--ink);
+    font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+  .btn.danger { color: var(--err); border-color: var(--err); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .bar { background: var(--bar); border-radius: 6px; height: 14px; overflow: hidden; display: flex; margin: 6px 0; }
+  .bar i { display: block; height: 100%; }
+  .used { background: var(--accent); }
+  .reserved { background: repeating-linear-gradient(45deg, var(--warn), var(--warn) 4px, transparent 4px, transparent 8px); }
+  .pill { display: inline-block; border-radius: 999px; padding: 1px 10px; font-size: 12px; font-weight: 600; color: #fff; white-space: nowrap; }
+  .pill.active { background: var(--ok); }
+  .pill.starting { background: var(--warn); }
+  .pill.sleep { background: var(--sleep); }
+  .pill.unloaded { background: var(--off); }
+  .pill.err { background: var(--err); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; }
+  .banner { border-radius: 8px; padding: 8px 12px; margin: 8px 0; font-size: 13px; }
+  .banner.err { background: color-mix(in srgb, var(--err) 15%, transparent); border: 1px solid var(--err); }
+  .banner.warn { background: color-mix(in srgb, var(--warn) 15%, transparent); border: 1px solid var(--warn); }
+  .hidden { display: none !important; }
+  .stale-data { opacity: .55; filter: grayscale(.35); }
+  .gpu-block { margin-bottom: 12px; }
+  .gpu-block:last-child { margin-bottom: 0; }
+  .gpu-title { font-weight: 600; }
+  .mode-card { border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin-bottom: 10px; }
+  .mode-card:last-child { margin-bottom: 0; }
+  .side-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .switch-bar { height: 6px; background: var(--bar); border-radius: 99px; overflow: hidden; margin-top: 6px; }
+  .switch-bar > i { display: block; height: 100%; background: var(--warn); }
+  .switch-bar.indeterminate > i { width: 40% !important; animation: slide 1.2s linear infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(350%); } }
+  input[type=password] {
+    width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--ground); color: var(--ink); font: inherit;
+  }
+  .auth-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  @media (max-width: 640px) {
+    body { padding: 10px; }
+    .head { align-items: flex-start; }
+    .head .btn { padding: 6px 10px; }
+    table.responsive thead { display: none; }
+    table.responsive, table.responsive tbody, table.responsive tr, table.responsive td { display: block; width: 100%; }
+    table.responsive tr { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 8px; padding: 6px; }
+    table.responsive td { border: 0; padding: 4px 2px; }
+    table.responsive td[data-label]::before {
+      content: attr(data-label) ": "; color: var(--muted); font-size: 12px;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="layout" id="vramsched-ui">
+  <header class="card wide head" id="header">
+    <div class="head-group">
+      <span class="brand">vramsched</span>
+      <span class="badge hidden" id="demoBadge">demo</span>
+      <span class="muted mono" id="daemonUrl"></span>
+    </div>
+    <div class="head-group">
+      <span class="muted"><span class="dot" id="liveDot"></span><span id="liveLabel">live</span> · updated <span id="updatedClock">—</span></span>
+      <button class="btn" id="pauseBtn" type="button">⏸ pause</button>
+      <button class="btn" id="refreshBtn" type="button">↻ refresh</button>
+      <button class="btn" id="themeBtn" type="button">◐ theme</button>
+      <button class="btn" id="tokenBtn" type="button">token…</button>
+    </div>
+  </header>
+
+  <section class="card wide hidden" id="authPanel">
+    <div class="banner warn">🔒 This daemon requires an admin token. Enter it to load live data.</div>
+    <input type="password" id="tokenInput" placeholder="admin bearer token (kept in this tab only)" autocomplete="off">
+    <div class="auth-row">
+      <button class="btn primary" id="tokenSave" type="button">save &amp; retry</button>
+      <button class="btn" id="tokenClear" type="button">clear token</button>
+    </div>
+  </section>
+
+  <div class="banner err hidden wide" id="errorBanner"></div>
+  <div class="banner err hidden wide" id="actionError"></div>
+
+  <section class="card wide" id="gpuPanel">
+    <h2>GPU &amp; Host RAM</h2>
+    <div id="gpuContent" class="stale-data"></div>
+  </section>
+
+  <section class="card" id="modesPanel">
+    <h2>Modes</h2>
+    <div id="modesContent" class="stale-data"></div>
+  </section>
+
+  <section class="card" id="modelsPanel">
+    <h2>Models</h2>
+    <div id="modelsContent" class="stale-data"></div>
+  </section>
+
+  <section class="card wide" id="leasesPanel">
+    <h2>Leases</h2>
+    <div id="leasesContent" class="stale-data"></div>
+  </section>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN_KEY = "vramsched_admin_token";
+  var THEME_KEY = "vramsched_theme";
+
+  var state = {
+    token: readSession(TOKEN_KEY),
+    paused: false,
+    needsAuth: false,
+    stale: false,
+    unreachable: false,
+    statusData: null,
+    telemetryData: null,
+    modesData: null,
+    leasesData: null,
+    lastGoodAt: null,
+    timer: null,
+    busy: false
+  };
+
+  function readSession(key) {
+    try { return window.sessionStorage.getItem(key); } catch (e) { return null; }
+  }
+  function writeSession(key, value) {
+    try {
+      if (value === null || value === undefined) window.sessionStorage.removeItem(key);
+      else window.sessionStorage.setItem(key, value);
+    } catch (e) { /* storage may be unavailable; keep in memory */ }
+  }
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  function pad2(n) { return n < 10 ? "0" + n : String(n); }
+
+  function clockTime(ts) {
+    var d = new Date(ts);
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+
+  function fmtSecs(sec) {
+    if (typeof sec !== "number" || !isFinite(sec)) return "";
+    if (sec < 0) sec = 0;
+    if (sec < 60) return Math.round(sec) + "s";
+    var m = Math.floor(sec / 60);
+    var s = Math.round(sec % 60);
+    return m + "m " + pad2(s) + "s";
+  }
+
+  function fmtMB(mb) {
+    var n = Number(mb || 0);
+    return Math.round(n) + " MB";
+  }
+
+  /* ---------- theme ---------- */
+  function systemTheme() {
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
+    return "light";
+  }
+  function applyTheme(theme) {
+    if (theme === "dark" || theme === "light") {
+      document.documentElement.setAttribute("data-theme", theme);
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  }
+  function currentTheme() {
+    var stored = readSession(THEME_KEY);
+    if (stored === "dark" || stored === "light") return stored;
+    var attr = document.documentElement.getAttribute("data-theme");
+    return attr === "dark" || attr === "light" ? attr : systemTheme();
+  }
+  applyTheme(readSession(THEME_KEY));
+  $("themeBtn").addEventListener("click", function () {
+    var next = currentTheme() === "dark" ? "light" : "dark";
+    writeSession(THEME_KEY, next);
+    applyTheme(next);
+  });
+
+  /* ---------- auth ---------- */
+  function showAuthPanel() { $("authPanel").classList.remove("hidden"); }
+  function hideAuthPanel() { $("authPanel").classList.add("hidden"); }
+
+  $("tokenBtn").addEventListener("click", function () {
+    $("authPanel").classList.toggle("hidden");
+    if (!$("authPanel").classList.contains("hidden")) $("tokenInput").focus();
+  });
+  $("tokenSave").addEventListener("click", function () {
+    var val = $("tokenInput").value;
+    if (!val) return;
+    state.token = val;
+    writeSession(TOKEN_KEY, val);
+    $("tokenInput").value = "";
+    state.needsAuth = false;
+    hideAuthPanel();
+    tick(true);
+  });
+  $("tokenClear").addEventListener("click", function () {
+    state.token = null;
+    writeSession(TOKEN_KEY, null);
+    $("tokenInput").value = "";
+    state.needsAuth = true;
+    showAuthPanel();
+    render();
+  });
+
+  function authHeaders() {
+    var headers = {};
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    return headers;
+  }
+
+  /* ---------- fetching ---------- */
+  function getJSON(path) {
+    return fetch(path, { headers: authHeaders(), cache: "no-store" }).then(function (res) {
+      if (res.status === 401) {
+        var uerr = new Error("unauthorized");
+        uerr.unauthorized = true;
+        throw uerr;
+      }
+      if (!res.ok) {
+        return res.text().then(function (text) {
+          var msg = "fetch " + path + " failed (" + res.status + ")";
+          try {
+            var j = JSON.parse(text);
+            if (j && j.error && j.error.message) msg = j.error.message;
+          } catch (e) {}
+          var err = new Error(msg);
+          err.status = res.status;
+          throw err;
+        });
+      }
+      return res.json();
+    }, function () {
+      var nerr = new Error("fetch " + path + " failed");
+      nerr.network = true;
+      throw nerr;
+    });
+  }
+
+  function schedule(ms) {
+    if (state.timer) clearTimeout(state.timer);
+    state.timer = setTimeout(function () { tick(false); }, ms);
+  }
+
+  function pollInterval() {
+    return state.needsAuth ? 5000 : 2000;
+  }
+
+  function tick(manual) {
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+    if (!manual && (state.paused || document.hidden)) return;
+    if (state.busy) return;
+    state.busy = true;
+
+    Promise.allSettled([
+      getJSON("/status"),
+      getJSON("/debug/telemetry"),
+      getJSON("/api/v1/modes"),
+      getJSON("/v1/leases")
+    ]).then(function (results) {
+      state.busy = false;
+      var unauthorized = results.some(function (r) {
+        return r.status === "rejected" && r.reason && r.reason.unauthorized;
+      });
+      if (unauthorized) {
+        state.needsAuth = true;
+        state.unreachable = false;
+        showAuthPanel();
+        render();
+        schedule(pollInterval());
+        return;
+      }
+      state.needsAuth = false;
+      hideAuthPanel();
+
+      var errors = [];
+      var gotAny = false;
+      function apply(result, assign) {
+        if (result.status === "fulfilled") {
+          assign(result.value);
+          gotAny = true;
+        } else {
+          errors.push(result.reason && result.reason.message ? result.reason.message : "request failed");
+        }
+      }
+      apply(results[0], function (v) { state.statusData = v; });
+      apply(results[1], function (v) { state.telemetryData = v; });
+      apply(results[2], function (v) { state.modesData = v; });
+      apply(results[3], function (v) { state.leasesData = v; });
+
+      if (gotAny) state.lastGoodAt = Date.now();
+      state.unreachable = results[0].status === "rejected" || errors.length >= 4;
+      state.stale = errors.length > 0;
+      renderBanner(errors);
+      render();
+      schedule(pollInterval());
+    });
+  }
+
+  function renderBanner(errors) {
+    var b = $("errorBanner");
+    if (!errors || errors.length === 0) {
+      b.classList.add("hidden");
+      b.textContent = "";
+      return;
+    }
+    var retry = Math.round(pollInterval() / 1000);
+    var stamp = state.lastGoodAt ? " Last good data shown greyed (" + clockTime(state.lastGoodAt) + ")." : "";
+    var prefix = errors.length >= 4 ? "⚠ daemon unreachable: " : "⚠ partial update failed: ";
+    b.textContent = prefix + errors[0] + " — retrying every " + retry + "s." + stamp;
+    b.classList.remove("hidden");
+  }
+
+  function showActionError(message) {
+    var b = $("actionError");
+    b.textContent = message;
+    b.classList.remove("hidden");
+    if (state.actionTimer) clearTimeout(state.actionTimer);
+    state.actionTimer = setTimeout(function () { b.classList.add("hidden"); }, 8000);
+  }
+  function clearActionError() {
+    $("actionError").classList.add("hidden");
+  }
+
+  function controlsLocked() {
+    return state.needsAuth || state.unreachable;
+  }
+
+  /* ---------- actions ---------- */
+  function sendAction(method, path, body) {
+    clearActionError();
+    var headers = authHeaders();
+    var opts = { method: method, headers: headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (res) {
+      if (res.status === 401) {
+        state.needsAuth = true;
+        showAuthPanel();
+        render();
+        return null;
+      }
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) {}
+        if (!res.ok) {
+          var msg = (data && data.error && data.error.message) || ("request failed (" + res.status + ")");
+          showActionError(msg);
+          return null;
+        }
+        tick(true);
+        return data;
+      });
+    }, function () {
+      showActionError("daemon unreachable; action not sent");
+      return null;
+    });
+  }
+
+  /* ---------- rendering ---------- */
+  function render() {
+    renderHeader();
+    renderGPU();
+    renderModes();
+    renderModels();
+    renderLeases();
+  }
+
+  function renderHeader() {
+    $("daemonUrl").textContent = window.location.origin;
+    var dot = $("liveDot");
+    dot.className = "dot";
+    var label = "live";
+    if (state.paused) { label = "paused"; dot.classList.add("paused"); }
+    else if (state.needsAuth) { label = "auth required"; dot.classList.add("stale"); }
+    else if (state.stale) { label = "stale"; dot.classList.add("stale"); }
+    $("liveLabel").textContent = label;
+    $("updatedClock").textContent = state.lastGoodAt ? clockTime(state.lastGoodAt) : "—";
+    $("pauseBtn").textContent = state.paused ? "▶ resume" : "⏸ pause";
+    var showDemo = !!(state.statusData && state.statusData.demo === true);
+    $("demoBadge").classList.toggle("hidden", !showDemo);
+    $("gpuContent").classList.toggle("stale-data", state.stale);
+    $("modesContent").classList.toggle("stale-data", state.stale);
+    $("modelsContent").classList.toggle("stale-data", state.stale);
+    $("leasesContent").classList.toggle("stale-data", state.stale);
+  }
+
+  function leaseReservedByGPU(gpuIndex, gpuName, gpuUUID) {
+    var leases = (state.leasesData && state.leasesData.data) || [];
+    var wanted = [String(gpuIndex)];
+    if (gpuName) wanted.push(String(gpuName));
+    if (gpuUUID) wanted.push(String(gpuUUID));
+    wanted = wanted.map(function (s) { return s.trim().toLowerCase(); });
+    function overlaps(parts) {
+      for (var i = 0; i < parts.length; i++) {
+        if (wanted.indexOf(parts[i]) !== -1) return true;
+      }
+      return false;
+    }
+    var total = 0;
+    for (var i = 0; i < leases.length; i++) {
+      var l = leases[i];
+      var g = l && l.gpu != null ? String(l.gpu).trim().toLowerCase() : "";
+      // Host-wide lease ("", "all", "__all__") counts on every GPU bar.
+      var matches = g === "" || g === "all" || g === "__all__";
+      if (!matches) {
+        var parts = g.split(",").map(function (p) { return p.trim(); })
+          .filter(function (p) { return p !== ""; });
+        matches = overlaps(parts);
+      }
+      if (matches) total += Number(l.vram_mb || 0);
+    }
+    return total;
+  }
+
+  function renderGPU() {
+    var el = $("gpuContent");
+    var snap = state.telemetryData || (state.statusData && state.statusData.telemetry) || null;
+    var html = "";
+    if (!snap) {
+      html += '<p class="muted">telemetry unavailable</p>';
+      el.innerHTML = html;
+      return;
+    }
+    var gpus = snap.gpus || [];
+    if (!snap.gpu_available || gpus.length === 0) {
+      html += '<p class="muted">no GPU telemetry (gpu: none) — model admission runs without VRAM limits.</p>';
+    } else {
+      for (var i = 0; i < gpus.length; i++) {
+        var g = gpus[i];
+        var total = Number(g.vram_total_mb || 0);
+        var used = Number(g.vram_used_mb || 0);
+        var reserved = leaseReservedByGPU(g.index, g.name, g.uuid);
+        var free = Math.max(0, total - used - reserved);
+        var usedPct = total > 0 ? Math.min(100, used / total * 100) : 0;
+        var resPct = total > 0 ? Math.min(100 - usedPct, reserved / total * 100) : 0;
+        html += '<div class="gpu-block">';
+        html += '<div class="side-row"><span class="gpu-title">GPU ' + esc(g.index) + (g.name ? " · " + esc(g.name) : "") + '</span>' +
+                '<span class="muted">' + esc(fmtMB(total)) + ' total</span></div>';
+        html += '<div class="bar"><i class="used" style="width:' + usedPct.toFixed(1) + '%"></i>' +
+                '<i class="reserved" style="width:' + resPct.toFixed(1) + '%"></i></div>';
+        html += '<span class="muted">' + esc(fmtMB(used)) + ' used by engines · ' +
+                esc(fmtMB(reserved)) + ' reserved by leases · ' + esc(fmtMB(free)) + ' free</span>';
+        html += '</div>';
+      }
+    }
+    var memTotal = Number(snap.mem_total_mb || 0);
+    var memAvail = Number(snap.mem_available_mb || 0);
+    html += '<div class="gpu-block">';
+    html += '<div class="side-row"><span class="gpu-title">Host RAM</span>' +
+            '<span class="muted">MemAvailable ' + esc(Math.round(memAvail)) + ' / ' + esc(Math.round(memTotal)) + ' MB</span></div>';
+    if (memTotal > 0) {
+      var availPct = Math.max(0, Math.min(100, memAvail / memTotal * 100));
+      html += '<div class="bar"><i class="used" style="width:' + availPct.toFixed(1) + '%"></i></div>';
+    } else {
+      html += '<p class="muted">host RAM telemetry unavailable</p>';
+    }
+    html += '</div>';
+    el.innerHTML = html;
+  }
+
+  function pillClass(stateName) {
+    var s = String(stateName || "");
+    if (s === "Active") return "active";
+    if (s === "Starting") return "starting";
+    if (s === "SleepingL1" || s === "SleepingL2") return "sleep";
+    if (s === "Unloaded") return "unloaded";
+    if (/error|fail/i.test(s)) return "err";
+    return "unloaded";
+  }
+
+  function transitionText(m) {
+    var parts = [];
+    if (m.transition) parts.push(m.transition);
+    if (m.transition_phase && m.transition_phase !== m.transition) parts.push(m.transition_phase);
+    if (m.transition_started_at) {
+      var secs = (Date.now() - new Date(m.transition_started_at).getTime()) / 1000;
+      if (isFinite(secs) && secs >= 0) parts.push(fmtSecs(secs));
+    }
+    return parts.join(" · ");
+  }
+
+  function renderModels() {
+    var el = $("modelsContent");
+    var models = (state.statusData && state.statusData.models) || [];
+    if (models.length === 0) {
+      el.innerHTML = '<p class="muted">no models configured</p>';
+      return;
+    }
+    var locked = controlsLocked();
+    var html = '<table class="responsive"><thead><tr>' +
+      '<th>model</th><th>state</th><th>gpu</th><th>vram</th><th>in-flight</th><th>queued</th><th>actions</th>' +
+      '</tr></thead><tbody>';
+    for (var i = 0; i < models.length; i++) {
+      var m = models[i];
+      var st = String(m.state || "");
+      var transitioning = m.transition || st === "Starting";
+      var trans = transitionText(m);
+      var actions = "";
+      if (transitioning) {
+        actions = '<span class="muted">' + esc(trans || "transitioning…") + '</span>';
+      } else {
+        if (st !== "Active" && st !== "Starting") {
+          actions += '<button class="btn primary" type="button" data-model-action="wake" data-model-id="' + esc(m.id) + '"' +
+            (locked ? " disabled" : "") + '>wake</button> ';
+        }
+        if (st === "Active") {
+          actions += '<button class="btn" type="button" data-model-action="sleep" data-model-id="' + esc(m.id) + '"' +
+            (locked ? " disabled" : "") + '>sleep</button> ';
+        }
+        actions += '<button class="btn danger" type="button" data-model-action="unload" data-model-id="' + esc(m.id) + '"' +
+          (locked ? " disabled" : "") + '>unload</button>';
+      }
+      var stateCell = '<span class="pill ' + pillClass(st) + '">' + esc(st) + '</span>';
+      if (trans) stateCell += ' <span class="muted">' + esc(trans) + '</span>';
+      html += '<tr>' +
+        '<td data-label="model"><b>' + esc(m.id) + '</b></td>' +
+        '<td data-label="state">' + stateCell + '</td>' +
+        '<td data-label="gpu">' + esc(m.gpu || "—") + '</td>' +
+        '<td data-label="vram">' + esc(m.vram_required_mb != null ? m.vram_required_mb : "—") + '</td>' +
+        '<td data-label="in-flight">' + esc(m.in_flight || 0) + '</td>' +
+        '<td data-label="queued">' + esc(m.queued || 0) + '</td>' +
+        '<td data-label="actions">' + actions + '</td>' +
+        '</tr>';
+    }
+    html += '</tbody></table>';
+    el.innerHTML = html;
+  }
+
+  function renderModes() {
+    var el = $("modesContent");
+    var modes = (state.modesData && state.modesData.data) || [];
+    if (modes.length === 0) {
+      el.innerHTML = '<p class="muted">no modes configured</p>';
+      return;
+    }
+    var locked = controlsLocked();
+    var html = "";
+    for (var i = 0; i < modes.length; i++) {
+      var mode = modes[i];
+      var switching = !!mode.switching;
+      html += '<div class="mode-card">';
+      html += '<div class="side-row"><span><b>Mode: ' + esc(mode.name) + '</b> ' +
+        '<span class="muted">alias ' + esc(mode.alias || mode.name) + (mode.keep_warm ? " · keep_warm" : "") + '</span></span></div>';
+      html += '<div class="muted">active: <b>' + esc(mode.active_option || "none") + '</b>' +
+        (mode.active_model ? ' (' + esc(mode.active_model) + ')' : '') + '</div>';
+
+      if (switching) {
+        var hasProgress = mode.switching_phase != null ||
+          mode.switching_elapsed_seconds != null ||
+          mode.switching_phase_elapsed_seconds != null ||
+          mode.eta_seconds != null ||
+          mode.wake_benchmark != null;
+        var target = mode.switching_target_model || mode.switching_to || "";
+        if (!hasProgress) {
+          html += '<div class="banner warn">⇄ switching…</div>';
+        } else {
+          var parts = [];
+          parts.push("⇄ switching" + (target ? " → <b>" + esc(target) + "</b>" : ""));
+          if (mode.switching_phase) parts.push("phase: <b>" + esc(mode.switching_phase) + "</b>");
+          if (typeof mode.switching_elapsed_seconds === "number") {
+            parts.push("elapsed " + esc(fmtSecs(mode.switching_elapsed_seconds)));
+          }
+          if (typeof mode.switching_phase_elapsed_seconds === "number") {
+            parts.push("phase " + esc(fmtSecs(mode.switching_phase_elapsed_seconds)));
+          }
+          if (typeof mode.eta_seconds === "number") {
+            parts.push("<b>ETA ~" + esc(fmtSecs(mode.eta_seconds)) + "</b>");
+          } else {
+            parts.push("<b>ETA unknown</b>");
+          }
+          var bench = "";
+          if (mode.wake_benchmark && mode.wake_benchmark.average_seconds > 0) {
+            bench = ' <span class="muted">(wake benchmark: ' +
+              esc(mode.wake_benchmark.samples) + ' samples, avg ' +
+              esc(fmtSecs(mode.wake_benchmark.average_seconds)) + ')</span>';
+          }
+          html += '<div class="banner warn">' + parts.join(" · ") + bench + '</div>';
+          if (typeof mode.eta_seconds === "number" && typeof mode.switching_elapsed_seconds === "number") {
+            var elapsed = Math.max(0, mode.switching_elapsed_seconds);
+            var eta = Math.max(0, mode.eta_seconds);
+            var denom = elapsed + eta;
+            var pct = denom > 0 ? Math.min(100, elapsed / denom * 100) : 0;
+            html += '<div class="switch-bar"><i style="width:' + pct.toFixed(1) + '%"></i></div>';
+          } else {
+            html += '<div class="switch-bar indeterminate"><i></i></div>';
+          }
+        }
+      }
+
+      var options = Object.keys(mode.options || {}).sort();
+      html += '<div class="btn-row">';
+      for (var j = 0; j < options.length; j++) {
+        var opt = options[j];
+        var active = mode.active_option === opt;
+        var dis = locked || switching;
+        html += '<button class="btn' + (active ? " primary" : "") + '" type="button" ' +
+          'data-mode-name="' + esc(mode.name) + '" data-mode-option="' + esc(opt) + '"' +
+          (dis ? " disabled" : "") + '>' + esc(opt) + (active ? " ✓" : "") + '</button>';
+      }
+      var offActive = mode.active_option === "off";
+      html += '<button class="btn danger" type="button" ' +
+        'data-mode-name="' + esc(mode.name) + '" data-mode-option="off"' +
+        ((locked || switching) ? " disabled" : "") + '>off' + (offActive ? " ✓" : "") + '</button>';
+      html += '</div>';
+      if (switching) html += '<div class="muted">controls locked while switching</div>';
+      html += '</div>';
+    }
+    el.innerHTML = html;
+  }
+
+  function renderLeases() {
+    var el = $("leasesContent");
+    var leases = (state.leasesData && state.leasesData.data) || [];
+    if (leases.length === 0) {
+      el.innerHTML = '<p class="muted">no active leases</p>';
+      return;
+    }
+    var locked = controlsLocked();
+    var now = Date.now();
+    var html = '<table class="responsive"><thead><tr>' +
+      '<th>id</th><th>gpu</th><th>vram</th><th>expires</th><th></th>' +
+      '</tr></thead><tbody>';
+    for (var i = 0; i < leases.length; i++) {
+      var l = leases[i];
+      var expiresText = "—";
+      if (l.expires_at) {
+        var rem = (new Date(l.expires_at).getTime() - now) / 1000;
+        if (isFinite(rem)) {
+          expiresText = rem <= 0 ? "expired" : fmtSecs(rem) + " left";
+        }
+        if (l.expires_at) {
+          var d = new Date(l.expires_at);
+          if (!isNaN(d.getTime())) expiresText += " (" + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds()) + ")";
+        }
+      }
+      html += '<tr>' +
+        '<td data-label="id" class="mono">' + esc(l.id) + '</td>' +
+        '<td data-label="gpu">' + esc(l.gpu || "—") + '</td>' +
+        '<td data-label="vram">' + esc(fmtMB(l.vram_mb)) + '</td>' +
+        '<td data-label="expires">' + esc(expiresText) + '</td>' +
+        '<td data-label="" ><button class="btn danger" type="button" data-lease-id="' + esc(l.id) + '"' +
+        (locked ? " disabled" : "") + '>delete</button></td>' +
+        '</tr>';
+    }
+    html += '</tbody></table>';
+    el.innerHTML = html;
+  }
+
+  /* ---------- event delegation ---------- */
+  $("gpuContent").addEventListener("click", function () {});
+  $("modelsContent").addEventListener("click", function (ev) {
+    var btn = ev.target.closest ? ev.target.closest("button[data-model-action]") : null;
+    if (!btn || btn.disabled) return;
+    var id = btn.getAttribute("data-model-id");
+    var action = btn.getAttribute("data-model-action");
+    if (action === "unload") {
+      if (!window.confirm("Unload model \"" + id + "\"? In-flight work may block this.")) return;
+    }
+    sendAction("POST", "/api/v1/models/" + encodeURIComponent(id) + "/" + action, undefined);
+  });
+  $("modesContent").addEventListener("click", function (ev) {
+    var btn = ev.target.closest ? ev.target.closest("button[data-mode-option]") : null;
+    if (!btn || btn.disabled) return;
+    var name = btn.getAttribute("data-mode-name");
+    var option = btn.getAttribute("data-mode-option");
+    var prompt = option === "off"
+      ? "Switch mode \"" + name + "\" off? This unloads the active model."
+      : "Switch mode \"" + name + "\" to \"" + option + "\"? Switching evicts the other model.";
+    if (!window.confirm(prompt)) return;
+    sendAction("POST", "/api/v1/modes/" + encodeURIComponent(name), { option: option });
+  });
+  $("leasesContent").addEventListener("click", function (ev) {
+    var btn = ev.target.closest ? ev.target.closest("button[data-lease-id]") : null;
+    if (!btn || btn.disabled) return;
+    var id = btn.getAttribute("data-lease-id");
+    if (!window.confirm("Delete lease \"" + id + "\"?")) return;
+    sendAction("DELETE", "/v1/leases/" + encodeURIComponent(id), undefined);
+  });
+
+  /* ---------- header controls ---------- */
+  $("pauseBtn").addEventListener("click", function () {
+    state.paused = !state.paused;
+    if (state.paused) {
+      if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+      render();
+    } else {
+      tick(true);
+    }
+  });
+  $("refreshBtn").addEventListener("click", function () { tick(true); });
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && !state.paused) tick(true);
+  });
+
+  render();
+  tick(false);
+})();
+</script>
+</body>
+</html>

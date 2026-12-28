@@ -1,0 +1,179 @@
+<!doctype html>
+<!-- Wireframe: vramsched /ui dashboard (D16). Screens: S1 desktop populated, S2 phone width,
+     S3 auth/unreachable/empty states, S4 mode switching in flight. Pins map to stories S2/S4 and hard rules.
+     Self-contained, no external assets; light/dark follow system; verified at 400px. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wireframe: vramsched /ui</title>
+<style>
+  :root { --ground:#f5f6f4; --surface:#fff; --ink:#111816; --muted:#59625f; --line:#dce0dd; --accent:#0e6b57; --mark:#ffe58a;
+          --ok:#178a4c; --warn:#b97d10; --sleep:#2b6cb0; --off:#8a8f8d; --err:#c0392b; --bar:#e3e7e4; }
+  @media (prefers-color-scheme: dark) { :root { --ground:#0e1412; --surface:#151d1a; --ink:#e8edea; --muted:#9aa6a1; --line:#26322e; --accent:#3fb393; --mark:#f2d46b;
+          --ok:#4cc38a; --warn:#e2b93b; --sleep:#63b3ed; --off:#6b7370; --err:#fc8181; --bar:#1d2723; } }
+  body { margin:0; background:var(--ground); color:var(--ink); font:15px/1.5 system-ui, sans-serif; padding:24px; }
+  .screen { display:grid; grid-template-columns: minmax(0,1fr) 320px; gap:24px; max-width:1200px; margin:0 auto 48px; }
+  @media (max-width: 900px) { .screen { grid-template-columns: 1fr; } }
+  .frame { background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:16px; position:relative; }
+  .phone { max-width:400px; }
+  .head { display:flex; gap:12px; align-items:baseline; margin-bottom:12px; flex-wrap:wrap; }
+  .route { font-family:ui-monospace, monospace; color:var(--muted); }
+  .box { border:1px dashed var(--line); border-radius:8px; padding:10px; margin:8px 0; position:relative; }
+  .btn { display:inline-block; border:1px solid var(--line); border-radius:8px; padding:6px 12px; min-height:28px; }
+  .btn.primary { background:var(--accent); color:var(--surface); border-color:var(--accent); }
+  .btn.danger { color:var(--err); border-color:var(--err); }
+  .pin { position:absolute; top:-10px; right:-10px; background:var(--mark); color:#111; border-radius:999px;
+         width:22px; height:22px; display:grid; place-items:center; font:700 12px system-ui; z-index:2; }
+  .notes ol { padding-left:20px; } .notes li { margin-bottom:10px; } .ref { color:var(--muted); font-size:12px; display:block; }
+  .bar { background:var(--bar); border-radius:6px; height:14px; overflow:hidden; display:flex; margin:4px 0; }
+  .bar i { display:block; height:100%; }
+  .used { background:var(--accent); } .reserved { background:repeating-linear-gradient(45deg,var(--warn),var(--warn) 4px,transparent 4px,transparent 8px); }
+  .pill { display:inline-block; border-radius:999px; padding:1px 10px; font-size:12px; font-weight:600; color:#fff; }
+  .pill.active{background:var(--ok);} .pill.starting{background:var(--warn);} .pill.sleep{background:var(--sleep);} .pill.unloaded{background:var(--off);} .pill.err{background:var(--err);}
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  .muted { color:var(--muted); font-size:12px; }
+  .banner { border-radius:8px; padding:8px 12px; margin:8px 0; font-size:13px; }
+  .banner.err { background:color-mix(in srgb, var(--err) 15%, transparent); border:1px solid var(--err); }
+  .banner.warn { background:color-mix(in srgb, var(--warn) 15%, transparent); border:1px solid var(--warn); }
+  .badge { background:var(--mark); color:#111; border-radius:6px; padding:1px 8px; font-size:12px; font-weight:700; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  @media (max-width:640px){ .grid2 { grid-template-columns:1fr; } }
+  input[type=password]{ width:100%; box-sizing:border-box; padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--ground); color:var(--ink); }
+</style>
+</head>
+<body>
+
+<section class="screen" id="screen-1">
+  <div class="frame">
+    <div class="head"><h2>S1 · Dashboard (desktop, populated)</h2><span class="route">GET /ui</span></div>
+    <div class="box" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+      <b>vramsched</b> <span class="badge">demo</span>
+      <span class="muted">http://127.0.0.1:8080 · updated 12:03:44 · ● live</span>
+      <span><span class="btn">⏸ pause</span> <span class="btn">↻ refresh</span> <span class="btn">◐ theme</span> <span class="btn">token…</span></span>
+      <span class="pin">1</span>
+    </div>
+    <div class="box">
+      <b>GPU 0 · NVIDIA RTX A4500</b> <span class="muted">20480 MB total</span>
+      <div class="bar"><i class="used" style="width:60%"></i><i class="reserved" style="width:20%"></i></div>
+      <span class="muted">12288 MB used by engines · 4096 MB reserved by leases · 4096 MB free</span><br>
+      <b>GPU 1 · GTX 1660 SUPER</b> <span class="muted">6144 MB total</span>
+      <div class="bar"><i class="used" style="width:17%"></i></div>
+      <b>Host RAM</b> <span class="muted">MemAvailable 22000 / 64000 MB</span>
+      <div class="bar"><i class="used" style="width:34%"></i></div>
+      <span class="pin">2</span>
+    </div>
+    <div class="box">
+      <b>Models</b>
+      <table>
+        <tr><th>model</th><th>state</th><th>gpu</th><th>vram</th><th>in-flight</th><th>queued</th><th>actions</th></tr>
+        <tr><td>demo-small <span class="muted">alias: small</span></td><td><span class="pill active">Active</span></td><td>0</td><td>2048</td><td>1</td><td>0</td>
+            <td><span class="btn">sleep</span> <span class="btn danger">unload</span></td></tr>
+        <tr><td>demo-large</td><td><span class="pill starting">Starting</span> <span class="muted">wake 4.2s</span></td><td>0</td><td>6144</td><td>0</td><td>2</td>
+            <td><span class="muted">waking…</span></td></tr>
+        <tr><td>whisper-large-v3</td><td><span class="pill sleep">SleepingL1</span></td><td>1</td><td>4096</td><td>0</td><td>0</td>
+            <td><span class="btn primary">wake</span> <span class="btn danger">unload</span></td></tr>
+      </table>
+      <span class="pin">3</span>
+    </div>
+    <div class="grid2">
+      <div class="box">
+        <b>Mode: demo</b> <span class="muted">alias local-demo · keep_warm</span><br>
+        active: <b>small</b> (demo-small)
+        <div style="margin-top:6px"><span class="btn primary">small ✓</span> <span class="btn">large</span> <span class="btn danger">off</span></div>
+        <span class="pin">4</span>
+      </div>
+      <div class="box">
+        <b>Leases</b>
+        <table>
+          <tr><th>id</th><th>gpu</th><th>vram</th><th>expires</th><th></th></tr>
+          <tr><td>lease-abc</td><td>0</td><td>4096</td><td>12:08:44</td><td><span class="btn danger">delete</span></td></tr>
+        </table>
+        <span class="pin">5</span>
+      </div>
+    </div>
+  </div>
+  <aside class="notes"><b>Notes</b><ol>
+    <li>Header: daemon URL, last-update time, live/paused dot, <b>demo badge</b> when /status <code>demo:true</code>. Pause stops polling; refresh forces a tick; theme toggles light/dark (default follows system); token button opens S3 prompt. <span class="ref">S2 · D16</span></li>
+    <li>Telemetry panel from /debug/telemetry: one bar per GPU — solid = engine-used, hatched = lease-reserved overlay; free = remainder. MemAvailable/MemTotal bar (never MemFree). Empty state: "no GPU telemetry (gpu: none)" + RAM bar still shown. <span class="ref">S2 · D16</span></li>
+    <li>Model table from /status models[]: state pill colors (Active green, Starting amber, SleepingL1/L2 blue, Unloaded grey, error red), in-flight/queued counters, transition + elapsed when present. Buttons POST /api/v1/models/{id}/wake|sleep|unload; disabled while a transition is in flight; <b>confirm() before unload</b>. 401 → S3 prompt; other errors → inline banner with error.message. <span class="ref">S2 · D16 · rule 7</span></li>
+    <li>Mode cards from /api/v1/modes: active option highlighted; clicking another option confirms ("switching evicts the other model") then POSTs {option}; off is danger-styled. Switching state renders S4. <span class="ref">S2 · D16 · D12</span></li>
+    <li>Lease table from /v1/leases: id, gpu, vram_mb, expiry countdown; delete confirms then DELETEs. Empty: "no active leases". Lease creation stays CLI/API (out of scope). <span class="ref">S2 · D16</span></li>
+  </ol></aside>
+</section>
+
+<section class="screen" id="screen-2">
+  <div class="frame phone">
+    <div class="head"><h2>S2 · Phone (400px)</h2><span class="route">/ui</span></div>
+    <div class="box"><b>vramsched</b> <span class="badge">demo</span><br><span class="muted">● live 12:03:44</span> <span class="btn">⏸</span> <span class="btn">◐</span><span class="pin">6</span></div>
+    <div class="box"><b>GPU 0 · A4500</b><div class="bar"><i class="used" style="width:60%"></i><i class="reserved" style="width:20%"></i></div><span class="muted">12288 used · 4096 leased · 4096 free</span><span class="pin">7</span></div>
+    <div class="box"><b>Mode: demo</b> → small<br><span class="btn primary">small ✓</span> <span class="btn">large</span> <span class="btn danger">off</span><span class="pin">8</span></div>
+    <div class="box"><b>Models</b><br>
+      demo-small <span class="pill active">Active</span> <span class="muted">gpu0 · 2048MB · 1✈</span><br><span class="btn">sleep</span> <span class="btn danger">unload</span><br><br>
+      demo-large <span class="pill starting">Starting</span> <span class="muted">wake 4.2s · 2 queued</span>
+      <span class="pin">9</span></div>
+    <div class="box"><b>Leases</b><br>lease-abc <span class="muted">gpu0 · 4096MB · 5m left</span> <span class="btn danger">delete</span><span class="pin">10</span></div>
+  </div>
+  <aside class="notes"><b>Notes</b><ol start="6">
+    <li>Single column &lt;640px; header collapses to icons; order: header → GPUs → modes → models → leases (mode switching is the primary phone job). <span class="ref">S2 · D16</span></li>
+    <li>Bars keep full width; numbers wrap under the bar, never truncate the GPU name. <span class="ref">D16</span></li>
+    <li>Mode buttons ≥40px touch targets; active option marked ✓. <span class="ref">D16 · rule 7</span></li>
+    <li>Model rows become stacked cards: pill + counters line, actions line. No horizontal scroll at 400px. <span class="ref">D16</span></li>
+    <li>Lease rows stacked; delete still confirms. <span class="ref">D16</span></li>
+  </ol></aside>
+</section>
+
+<section class="screen" id="screen-3">
+  <div class="frame">
+    <div class="head"><h2>S3 · Auth / unreachable / empty</h2><span class="route">/ui states</span></div>
+    <div class="box">
+      <div class="banner warn">🔒 This daemon requires an admin token. Enter it to load live data.</div>
+      <input type="password" placeholder="admin bearer token (kept in this tab only)">
+      <div style="margin-top:6px"><span class="btn primary">save &amp; retry</span> <span class="btn">clear token</span></div>
+      <span class="pin">11</span>
+    </div>
+    <div class="box">
+      <div class="banner err">⚠ daemon unreachable: fetch /status failed — retrying every 2s. Last good data shown greyed (12:03:40).</div>
+      <span class="pin">12</span>
+    </div>
+    <div class="box">
+      <b>GPU</b><br><span class="muted">no GPU telemetry (telemetry.gpu: none) — model admission runs without VRAM limits.</span><br>
+      <b>Host RAM</b><div class="bar"><i class="used" style="width:34%"></i></div>
+      <b>Leases</b> <span class="muted">no active leases</span> · <b>Modes</b> <span class="muted">no modes configured</span>
+      <span class="pin">13</span>
+    </div>
+  </div>
+  <aside class="notes"><b>Notes</b><ol start="11">
+    <li>Shown when any data GET returns 401. Token stored in <b>sessionStorage only</b> (never localStorage/URL/HTML), sent as <code>Authorization: Bearer</code>; "clear token" removes it and re-prompts. Polling backs off to 5s while unauthenticated (no retry storm). <span class="ref">rule 2 · rule 7 · D16</span></li>
+    <li>Network failure: red banner + keep polling 2s; stale data stays visible but greyed with its timestamp; controls disabled while unreachable. <span class="ref">D16</span></li>
+    <li>Empty states per panel: gpu:none note (demo default), RAM bar still rendered, "no active leases", "no modes configured". Never render blank panels. <span class="ref">D13 · D16</span></li>
+  </ol></aside>
+</section>
+
+<section class="screen" id="screen-4">
+  <div class="frame">
+    <div class="head"><h2>S4 · Mode switching in flight</h2><span class="route">/api/v1/modes (switching)</span></div>
+    <div class="box">
+      <b>Mode: a4500</b> <span class="muted">alias local-a4500</span><br>
+      <div class="banner warn">⇄ switching <b>qwen → glimmer</b> · phase: <b>starting</b> · elapsed 42s · phase 12s · <b>ETA ~18s</b> <span class="muted">(wake benchmark: 8 samples, avg 30s)</span></div>
+      <div class="bar"><i class="used" style="width:70%"></i></div>
+      <span class="btn" style="opacity:.5">qwen</span> <span class="btn" style="opacity:.5">glimmer</span> <span class="btn" style="opacity:.5">off</span>
+      <span class="muted">controls locked while switching</span>
+      <span class="pin">14</span>
+    </div>
+    <div class="box">
+      <b>Mode: a4500</b> <span class="muted">(no benchmark yet — first wake)</span><br>
+      <div class="banner warn">⇄ switching → glimmer · phase: admission · elapsed 3s · ETA unknown</div>
+      <span class="pin">15</span>
+    </div>
+  </div>
+  <aside class="notes"><b>Notes</b><ol start="14">
+    <li>Uses the optional PR #8 fields: switching_target_model, switching_phase, switching_elapsed_seconds, switching_phase_elapsed_seconds, eta_seconds, wake_benchmark. Progress bar = elapsed/(elapsed+eta) when eta known, else indeterminate stripe. Option buttons disabled while switching; POST during switch would 503 anyway. <span class="ref">S2/S4 · D12 · D16</span></li>
+    <li>First-ever wake has no benchmark: show phase + elapsed, "ETA unknown" — never invent a number. Fields absent (older daemon) → plain "switching…" banner. <span class="ref">D12 omitempty · rule: say what the data shows</span></li>
+  </ol></aside>
+</section>
+
+</body>
+</html>

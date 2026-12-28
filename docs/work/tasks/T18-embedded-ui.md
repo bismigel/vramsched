@@ -60,9 +60,10 @@ pills, active leases, and switch modes with one click — served from the binary
 - proof: `export PATH=/nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0/bin:$PATH && go build ./... && go vet ./... && go test -race ./...`
 - proof: `export PATH=/nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0/bin:$PATH && go test -race ./internal/proxy -run 'TestUI' -v`
 - proof: `grep -c "localStorage" internal/proxy/ui/index.html; test $? -eq 1` (no localStorage anywhere)
+
+## Orchestrator checks
 - Orchestrator: browser checks via chrome-devtools against live `serve --demo` — desktop + 400px, both themes,
   mode switch with confirm, token prompt with admin auth enabled, empty states.
 - Human: screenshots at desktop + 400px in both themes, attached to the review artifact.
-
 ## Out of scope
 - Lease creation UI, reload button (not v3), any daemon API change, screenshots in docs (T21 references them).

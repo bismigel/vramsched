@@ -42,7 +42,8 @@ operator can watch a k8s_pod cold-start or an eviction without spamming `status`
 - Tests: renderWatch golden-ish assertions (contains GPU name, bar cells, model state, lease id; no ANSI when
   tty=false or NO_COLOR; ANSI home+clear when tty=true); zero-total safety; interval validation; fetch-error
   line rendered while other panels survive (httptest server returning partial failures).
-- Orchestrator: live `status --watch` against `serve --demo` in a herdr pane during a mode switch; verify redraw.
 
+## Orchestrator checks
+- Orchestrator: live `status --watch` against `serve --demo` in a herdr pane during a mode switch; verify redraw.
 ## Out of scope
 - UI (T18), lease creation, any daemon-side change.

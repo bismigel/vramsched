@@ -67,9 +67,10 @@ for f in ['README.md','docs/config-reference.md','docs/modes.md','docs/k8s-pod.m
 print('broken links:',bad); assert not bad
 EOF`
 - proof: `export PATH=/nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0/bin:$PATH && go test -race ./internal/config -run TestLoadExampleConfig`
+
+## Orchestrator checks
 - Orchestrator: read the README as a stranger (skim path), verify every moved section exists in docs/, spot-check
   CLI transcripts against the real binary.
-
 ## Out of scope
 - LICENSE (owner's decision at T22), AGENTS.md/.orchestra (orchestrator writes them), screenshots (orchestrator
   captures after T18; docs/ui.md describes states in text).

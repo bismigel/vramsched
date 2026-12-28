@@ -47,7 +47,8 @@ pinned/in-flight, which mode option is active.
   external residual; 409 details name mode+active option; mode-off details; 429 details+Retry-After;
   lease-create 503 details; SSE error frame carries details; existing message/type/code strings unchanged
   where tests already assert them.
-- Orchestrator: live check against a real lease on GPU 0 (malunggay-ai) — 503 names the lease.
 
+## Orchestrator checks
+- Orchestrator: live check against a real lease on GPU 0 (malunggay-ai) — 503 names the lease.
 ## Out of scope
 - New error codes, UI rendering of details (T18 shows error.message), reload conflicts (T20 uses the same shape).

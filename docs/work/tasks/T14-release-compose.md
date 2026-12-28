@@ -41,16 +41,12 @@ toolchain, and single-node users can `docker compose up` without k3s.
 - none. README/docs mentions are T21; main.go version vars are T12.
 
 ## Acceptance
-- proof: `cd /mnt/dev/projects/vramsched && cat > /tmp/t14-yaml-check.go <<'EOF'
-package main
-import ("fmt";"os";"gopkg.in/yaml.v3")
-func main(){ for _,f:=range os.Args[1:]{ b,err:=os.ReadFile(f); if err!=nil{fmt.Println(err);os.Exit(1)}; var v any; if err:=yaml.Unmarshal(b,&v);err!=nil{fmt.Println(f,err);os.Exit(1)} }; fmt.Println("yaml ok") }
-EOF
-go run /tmp/t14-yaml-check.go .goreleaser.yaml .github/workflows/release.yml deploy/docker-compose.yml`
+- proof: `printf 'package main\nimport ("fmt";"os";"gopkg.in/yaml.v3")\nfunc main(){for _,f:=range os.Args[1:]{b,e:=os.ReadFile(f);if e!=nil{fmt.Println(e);os.Exit(1)};var v any;if e:=yaml.Unmarshal(b,&v);e!=nil{fmt.Println(f,e);os.Exit(1)}};fmt.Println("yaml ok")}\n' > /tmp/t14check.go && go run /tmp/t14check.go .goreleaser.yaml .github/workflows/release.yml deploy/docker-compose.yml`
   (run from the worktree root; yaml.v3 is already a direct dependency — the sandbox has no PyYAML/docker)
+
+## Orchestrator checks
 - Orchestrator: compose syntax + healthcheck binary path review (no docker/podman on this host — validate
   `docker compose config` on a docker-capable machine or in CI at T22); `goreleaser check` via
   `go run github.com/goreleaser/goreleaser/v2@latest check` before tagging v0.3.0 (T22); ldflags names match T12's vars.
-
 ## Out of scope
 - Tagging/releasing (T22, owner's go), README quickstart text (T21), version subcommand (T12).

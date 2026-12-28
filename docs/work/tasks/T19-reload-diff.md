@@ -70,7 +70,8 @@ with zero runtime side effects. T20 wires it into the app.
   conflict; multiple conflicts collected in one pass; identical configs → empty plan + Unchanged count;
   determinism (same input → same order); mid-switch mode conflict; `off` survives option changes; removal
   while off allowed; ReloadOnUnknownSleep treated as hard.
-- Orchestrator: review rule table against D19 line by line.
 
+## Orchestrator checks
+- Orchestrator: review rule table against D19 line by line.
 ## Out of scope
 - Applying the plan, HTTP endpoint, SIGHUP, driver pre-build (T20 core / T23 surface).

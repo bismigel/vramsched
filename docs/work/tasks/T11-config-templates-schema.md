@@ -64,7 +64,8 @@ cutting k8s_pod/process boilerplate. The schema also gains the two fields later 
   template or a sibling model); unknown ref error names model+template; nesting rejected; unknown field in a
   template rejected; `demo:` YAML key rejected; sse interval default 5s / 0s allowed / negative rejected;
   a pre-v3 config (no templates) parses identically.
-- Orchestrator: review merge table against D18; run example-config doctor.
 
+## Orchestrator checks
+- Orchestrator: review merge table against D18; run example-config doctor.
 ## Out of scope
 - DemoConfig()/init (T12), SSE behavior (T15), reload diff (T19). Schema fields only here.

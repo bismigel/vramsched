@@ -18,9 +18,9 @@ blueprint `floorplan/` (not committed). Base: `origin/main`; everything lands vi
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
 | T10 | Land pending mode-ETA + OpenWebUI (PR #8) | orchestrator | none | done | [T10](tasks/T10-land-pending-eta.md) |
-| T11 | Config schema: templates + demo/sse fields | worker | none | ready | [T11](tasks/T11-config-templates-schema.md) |
-| T13 | Typed capacity errors naming blockers | worker | none | ready | [T13](tasks/T13-capacity-blocker-errors.md) |
-| T14 | GoReleaser + release workflow + compose | worker | none | ready | [T14](tasks/T14-release-compose.md) |
+| T11 | Config schema: templates + demo/sse fields (PR #34) | worker | none | ready | [T11](tasks/T11-config-templates-schema.md) |
+| T13 | Typed capacity errors naming blockers (PR #33) | worker | none | ready | [T13](tasks/T13-capacity-blocker-errors.md) |
+| T14 | GoReleaser + release workflow + compose (PR #35) | worker | none | ready | [T14](tasks/T14-release-compose.md) |
 
 ### Wave 2
 | ID | Title | Delegation | Depends | Status | File |

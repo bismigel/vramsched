@@ -1,7 +1,7 @@
 ---
 id: T12
 title: First-run CLI — version, serve --demo, init
-status: draft
+status: ready
 depends: T11
 delegation: worker
 wave: 2
@@ -74,8 +74,9 @@ reports the installed build.
 - Tests: DemoConfig passes validation + exact field values; Generate with a stubbed CommandRunner (2 NVIDIA GPUs
   via CSV) → config.Load succeeds, budgets/index correct; GPU-less path; overwrite guard (function-level);
   init output round-trips. main_test.go: version output, --demo/--config exclusion exit 2.
+
+## Orchestrator checks
 - Orchestrator: live `serve --demo` on this GPU-less-safe path + curl SSE stream + /status (T15 adds demo flag);
   `init` on malunggay-ai (2 real GPUs) then `doctor --config` on the output.
-
 ## Out of scope
 - /status demo:true + app wiring (T18), status --watch (T17), release CI (T14), docs (T21).

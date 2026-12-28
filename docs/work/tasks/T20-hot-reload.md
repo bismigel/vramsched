@@ -66,7 +66,8 @@ the manager + app core; T23 adds the HTTP endpoint, proxy map swap, mode reconci
   test; driver Close-failure tolerated; pre-build failure closes built drivers and mutates nothing;
   TryLock concurrency → ErrReloadInProgress; demo/unset-source/invalid-file typed errors; **in-flight Acquire
   completes across ApplyReload; held lease untouched** (lease manager not referenced).
-- Orchestrator: review lock scope (manager.mu vs model.mu vs atomics) line by line; live SIGHUP check at T23.
 
+## Orchestrator checks
+- Orchestrator: review lock scope (manager.mu vs model.mu vs atomics) line by line; live SIGHUP check at T23.
 ## Out of scope
 - HTTP endpoint, proxy atomic map swap, mode reconcile, SIGHUP wiring, CLI (all T23). Diff library (T19).

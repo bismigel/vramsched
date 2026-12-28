@@ -64,7 +64,8 @@ and external (non-vramsched) usage — so T16 can put them in OpenAI `error.deta
   Owner, State:"held"}; host-wide lease blocks every GPU; pinned-model blocker; external residual blocker;
   multi-GPU dedup; `errors.Is` compatibility; blockers sorted desc; RAM kind; bare-sentinel fail-fast paths also
   yield CapacityError; resolveTargets config error stays a plain wrapped sentinel.
-- Orchestrator: review that no admission slow-path behavior changed (only error payloads).
 
+## Orchestrator checks
+- Orchestrator: review that no admission slow-path behavior changed (only error payloads).
 ## Out of scope
 - HTTP error payloads (T16), evictor admission logic changes (none allowed).

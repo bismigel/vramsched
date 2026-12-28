@@ -66,8 +66,9 @@ streams keep streaming; leases stay held.
   (T15 path) completes; held lease survives; mode reconcile preserves active option, adds at default, drops
   removed, rewrites state file (existing state-file test still passes); mid-switch → 409; concurrent reload →
   409 reload_in_progress; SIGHUP goroutine invokes Reload (function-level test with a fake Reloader).
+
+## Orchestrator checks
 - Orchestrator: live daemon — long mock stream + lease held, edit aliases, SIGHUP, stream completes, lease
   intact; rejected hard change names conflicts; curl POST reload with admin token.
-
 ## Out of scope
 - Manager/app core (T20), Diff (T19), node-agent reload, UI reload button, `vramsched reload` verb.

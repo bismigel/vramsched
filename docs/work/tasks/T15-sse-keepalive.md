@@ -1,7 +1,7 @@
 ---
 id: T15
 title: SSE keepalive while waking
-status: draft
+status: ready
 depends: T11 T13
 delegation: worker
 wave: 2
@@ -69,7 +69,8 @@ so Traefik/Nginx/OpenAI SDKs keep the connection.
   stay JSON (existing tests unchanged); non-stream unchanged; interval 0 legacy; disconnect mid-wake cancels
   (orphan abort, no goroutine leak); lenient stream parse (`"true"` string → non-stream, no 400);
   audio route with stream:true never commits SSE.
-- Orchestrator: live `serve --demo` + `curl -N` through a slow wake (after T12 lands); frame inspection.
 
+## Orchestrator checks
+- Orchestrator: live `serve --demo` + `curl -N` through a slow wake (after T12 lands); frame inspection.
 ## Out of scope
 - /status demo flag + Options.Demo (T18), blocker details population (T16), UI (T18), reload (T20).

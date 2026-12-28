@@ -17,23 +17,23 @@ blueprint `floorplan/` (not committed). Base: `origin/main`; everything lands vi
 ### Wave 1 — parallel foundations
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T10 | Land pending mode-ETA + OpenWebUI (PR #8) | orchestrator | none | done | [T10](tasks/T10-land-pending-eta.md) |
-| T11 | Config schema: templates + demo/sse fields (PR #34) | worker | none | ready | [T11](tasks/T11-config-templates-schema.md) |
-| T13 | Typed capacity errors naming blockers (PR #33) | worker | none | ready | [T13](tasks/T13-capacity-blocker-errors.md) |
-| T14 | GoReleaser + release workflow + compose (PR #35) | worker | none | ready | [T14](tasks/T14-release-compose.md) |
+| T10 | Land pending mode-ETA + OpenWebUI (PR #8, merged) | orchestrator | none | done | [T10](tasks/T10-land-pending-eta.md) |
+| T11 | Config schema: templates + demo/sse fields (PR #34, merged) | worker | none | done | [T11](tasks/T11-config-templates-schema.md) |
+| T13 | Typed capacity errors naming blockers (PR #33, merged) | worker | none | done | [T13](tasks/T13-capacity-blocker-errors.md) |
+| T14 | GoReleaser + release workflow + compose (PR #35, merged) | worker | none | done | [T14](tasks/T14-release-compose.md) |
 
 ### Wave 2
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T12 | First-run CLI: version / --demo / init | worker | T11 | draft | [T12](tasks/T12-first-run-cli.md) |
-| T15 | SSE keepalive + demo status flag | worker | T11 | draft | [T15](tasks/T15-sse-keepalive.md) |
+| T12 | First-run CLI: version / --demo / init (PR #38, merged) | worker | T11 | done | [T12](tasks/T12-first-run-cli.md) |
+| T15 | SSE keepalive (PR #37, merged) | worker | T11 T13 | done | [T15](tasks/T15-sse-keepalive.md) |
 
 ### Wave 3 — parallel
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
 | T16 | OpenAI error details naming blockers | worker | T13 T15 | draft | [T16](tasks/T16-error-details.md) |
 | T17 | status --watch | worker | T12 | draft | [T17](tasks/T17-status-watch.md) |
-| T19 | Reload diff library | worker | T11 | draft | [T19](tasks/T19-reload-diff.md) |
+| T19 | Reload diff library (PR #36, merged) | worker | T11 | done | [T19](tasks/T19-reload-diff.md) |
 
 ### Wave 4
 | ID | Title | Delegation | Depends | Status | File |

@@ -219,7 +219,8 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 			AdminToken:   readTokenEnv(cfg.Server.Auth.AdminTokenEnv),
 			ClusterToken: readTokenEnv(cfg.Cluster.AuthTokenEnv),
 		},
-		MetricsPath: cfg.Observability.MetricsPath,
+		MetricsPath:          cfg.Observability.MetricsPath,
+		SSEKeepaliveInterval: cfg.Server.SSEKeepaliveInterval.Duration(),
 	})
 	mgr.SetIdleExempt(p.IsModelIdleExempt)
 	_ = ctx

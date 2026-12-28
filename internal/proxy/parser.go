@@ -22,53 +22,62 @@ const (
 var ErrBodyTooLarge = errors.New("request body too large")
 
 // PeekJSONModel reads a JSON request body with the default 32 MiB cap, extracts
-// "model", and rewinds r.Body before returning.
-func PeekJSONModel(r *http.Request) (string, error) {
+// "model" and a lenient "stream" flag, and rewinds r.Body before returning.
+func PeekJSONModel(r *http.Request) (string, bool, error) {
 	return PeekJSONModelWithLimit(r, defaultMaxJSONBodyBytes)
 }
 
 // PeekJSONModelWithLimit reads a JSON request body up to maxBytes, extracts
-// "model", and rewinds r.Body before returning.
-func PeekJSONModelWithLimit(r *http.Request, maxBytes int64) (string, error) {
+// "model" and a lenient "stream" flag, and rewinds r.Body before returning.
+func PeekJSONModelWithLimit(r *http.Request, maxBytes int64) (string, bool, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxJSONBodyBytes
 	}
 	if r.Body == nil {
-		return "", errors.New("request body is empty")
+		return "", false, errors.New("request body is empty")
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	_ = r.Body.Close()
 	if err != nil {
-		return "", fmt.Errorf("read request body: %w", err)
+		return "", false, fmt.Errorf("read request body: %w", err)
 	}
 	if int64(len(data)) > maxBytes {
-		return "", ErrBodyTooLarge
+		return "", false, ErrBodyTooLarge
 	}
-	model, err := ParseJSONModel(data)
+	model, stream, err := parseJSONModelAndStream(data)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(data))
 	r.ContentLength = int64(len(data))
 	r.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
-	return model, nil
+	return model, stream, nil
 }
 
 // ParseJSONModel extracts the top-level "model" string from a JSON object.
 func ParseJSONModel(data []byte) (string, error) {
+	model, _, err := parseJSONModelAndStream(data)
+	return model, err
+}
+
+func parseJSONModelAndStream(data []byte) (string, bool, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
-		return "", errors.New("empty JSON body")
+		return "", false, errors.New("empty JSON body")
 	}
 	var payload struct {
-		Model string `json:"model"`
+		Model  string          `json:"model"`
+		Stream json.RawMessage `json:"stream"`
 	}
 	if err := decodeJSON(trimmed, &payload); err != nil {
-		return "", fmt.Errorf("invalid JSON body: %w", err)
+		return "", false, fmt.Errorf("invalid JSON body: %w", err)
 	}
-	return strings.TrimSpace(payload.Model), nil
+	// Lenient stream parse: only the literal JSON boolean true counts;
+	// non-boolean values (including "true") mean false and never 400.
+	stream := strings.TrimSpace(string(payload.Stream)) == "true"
+	return strings.TrimSpace(payload.Model), stream, nil
 }
 
 // RewriteJSONModel replaces the top-level "model" field in the request body

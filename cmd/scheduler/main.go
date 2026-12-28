@@ -101,6 +101,7 @@ Usage:
   vramsched serve  --demo [--log-level info]
   vramsched doctor --config config.yaml
   vramsched status [--scheduler http://127.0.0.1:8080] [--token TOKEN]
+                   [--watch] [--interval 1s]
   vramsched model  [--scheduler URL] [--token TOKEN] [--level 1|2] <wake|sleep|unload> <model-name>
   vramsched mode   [--scheduler URL] [--token TOKEN] list | status <mode> | set <mode> <option>
   vramsched lease  --vram 18000 [--gpu 0] [--ttl 10m] [--acquire-timeout 5m]
@@ -366,10 +367,29 @@ func runStatus(args []string) error {
 	schedulerURL := fs.String("scheduler", envOr("VRAMSCHED_URL", "http://127.0.0.1:8080"), "scheduler base URL")
 	timeout := fs.Duration("timeout", 10*time.Second, "HTTP timeout")
 	token := fs.String("token", envOr("VRAMSCHED_ADMIN_TOKEN", ""), "admin bearer token")
+	watch := fs.Bool("watch", false, "poll status and redraw continuously")
+	interval := fs.Duration("interval", time.Second, "poll interval for --watch (minimum 100ms)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *interval < 100*time.Millisecond {
+		return &exitError{code: 2, err: fmt.Errorf("--interval must be at least 100ms (got %s)", *interval)}
+	}
 	client := &http.Client{Timeout: *timeout}
+	if *watch {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		base := strings.TrimRight(*schedulerURL, "/")
+		tty := stdoutIsTTY()
+		color := tty && os.Getenv("NO_COLOR") == ""
+		if err := watchLoop(ctx, os.Stdout, base, *token, client, *interval, tty, color); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stdout)
+		}
+		return nil
+	}
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(*schedulerURL, "/")+"/status", nil)
 	if err != nil {
 		return err

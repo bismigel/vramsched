@@ -153,6 +153,20 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 	leases := lease.NewManager(evictor, cfg.Scheduler.DefaultLeaseTTL.Duration(), cfg.Scheduler.MaxLeaseTTL.Duration())
 	evictor.SetLeaseReserve(leases.ReservedVRAMMB)
 	evictor.SetLeaseReserveByGPU(leases.ReservedVRAMMBForGPU)
+	evictor.SetLeaseBlockersByGPU(func(gpu string) []scheduler.Blocker {
+		active := leases.ActiveByGPU(gpu)
+		out := make([]scheduler.Blocker, 0, len(active))
+		for _, l := range active {
+			out = append(out, scheduler.Blocker{
+				Kind:   "lease",
+				ID:     l.ID,
+				Owner:  l.Holder,
+				VRAMMB: l.VRAMMB,
+				State:  "held",
+			})
+		}
+		return out
+	})
 
 	registry := cluster.NewRegistry(cfg.Cluster.NodeTTL.Duration())
 	sweeper := scheduler.NewSweeper(mgr, cfg.Scheduler.SweepInterval.Duration(), logger)

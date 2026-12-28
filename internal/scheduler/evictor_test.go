@@ -628,3 +628,241 @@ func TestEvictorPerGPULeaseReservation(t *testing.T) {
 		t.Fatalf("gpu0 blocked admission took %v; want fail-fast", elapsed)
 	}
 }
+
+func findBlocker(blockers []Blocker, kind, id string) (Blocker, bool) {
+	for _, b := range blockers {
+		if b.Kind == kind && b.ID == id {
+			return b, true
+		}
+	}
+	return Blocker{}, false
+}
+
+func TestEvictorCapacityErrorHeldLeaseAndErrorsIs(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	collector := collectorFunc(func(ctx context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 20470, VRAMFreeMB: 20470}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 20470, VRAMFreeMB: 20470,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 49152,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	evictor.SetLeaseReserveByGPU(func(gpu string) int64 {
+		if gpu == "0" {
+			return 18000
+		}
+		return 0
+	})
+	evictor.SetLeaseBlockersByGPU(func(gpu string) []Blocker {
+		if gpu == "0" {
+			return []Blocker{{Kind: "lease", ID: "lse_held", Owner: "alice", VRAMMB: 18000, State: "held"}}
+		}
+		return nil
+	})
+	_, err := evictor.Admit(context.Background(), AdmissionRequest{ModelID: "new", GPU: "0", VRAMMB: 5000, Priority: manager.PriorityAPI})
+	if !errors.Is(err, ErrInsufficientVRAM) {
+		t.Fatalf("error = %v, want errors.Is ErrInsufficientVRAM", err)
+	}
+	var ce *CapacityError
+	if !errors.As(err, &ce) {
+		t.Fatalf("error = %T, want *CapacityError", err)
+	}
+	if ce.Kind != "vram" || ce.RequiredMB != 5000 || ce.FreeMB != 20470-18000 || len(ce.GPUs) != 1 || ce.GPUs[0] != "0" {
+		t.Fatalf("CapacityError = %+v", ce)
+	}
+	b, ok := findBlocker(ce.Blockers, "lease", "lse_held")
+	if !ok || b.Owner != "alice" || b.VRAMMB != 18000 || b.State != "held" {
+		t.Fatalf("lease blocker = %+v, ok=%v (all=%+v)", b, ok, ce.Blockers)
+	}
+}
+
+func TestEvictorCapacityErrorExternalResidual(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	collector := collectorFunc(func(ctx context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 20470, VRAMUsedMB: 16000, VRAMFreeMB: 4470}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 20470, VRAMUsedMB: 16000, VRAMFreeMB: 4470,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 49152,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	_, err := evictor.Admit(context.Background(), AdmissionRequest{ModelID: "too-big", GPU: "0", VRAMMB: 10000, Priority: manager.PriorityAPI})
+	var ce *CapacityError
+	if !errors.As(err, &ce) {
+		t.Fatalf("error = %T (%v), want *CapacityError", err, err)
+	}
+	b, ok := findBlocker(ce.Blockers, "external", "external")
+	if !ok || b.VRAMMB != 16000 || b.Owner != "" || b.State != "" {
+		t.Fatalf("external blocker = %+v, ok=%v (all=%+v)", b, ok, ce.Blockers)
+	}
+}
+
+func TestEvictorCapacityErrorPinnedAndSortedBlockers(t *testing.T) {
+	pinned, err := driver.NewPinnedDriver(driver.PinnedOptions{
+		ID: "whisper", Endpoint: "http://127.0.0.1:1", VRAMRequiredMB: 8000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := newEvictTestManager(t, manager.ModelOptions{Driver: pinned, IdleTTL: time.Minute, StartupTimeout: time.Second})
+	collector := collectorFunc(func(ctx context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 20470, VRAMUsedMB: 13000, VRAMFreeMB: 7470}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 20470, VRAMUsedMB: 13000, VRAMFreeMB: 7470,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 49152,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	evictor.SetLeaseReserveByGPU(func(gpu string) int64 { return 1000 })
+	evictor.SetLeaseBlockersByGPU(func(gpu string) []Blocker {
+		return []Blocker{{Kind: "lease", ID: "lse_small", Owner: "bob", VRAMMB: 1000, State: "held"}}
+	})
+	_, err = evictor.Admit(context.Background(), AdmissionRequest{ModelID: "new", GPU: "0", VRAMMB: 9000, Priority: manager.PriorityAPI})
+	var ce *CapacityError
+	if !errors.As(err, &ce) {
+		t.Fatalf("error = %T (%v), want *CapacityError", err, err)
+	}
+	if len(ce.Blockers) != 3 {
+		t.Fatalf("blockers = %+v, want 3", ce.Blockers)
+	}
+	if ce.Blockers[0].Kind != "model" || ce.Blockers[0].ID != "whisper" || ce.Blockers[0].VRAMMB != 8000 || ce.Blockers[0].State != "Active" || ce.Blockers[0].Owner != "" {
+		t.Fatalf("top blocker = %+v", ce.Blockers[0])
+	}
+	if ce.Blockers[1].Kind != "external" || ce.Blockers[1].VRAMMB != 4000 {
+		t.Fatalf("second blocker = %+v", ce.Blockers[1])
+	}
+	if ce.Blockers[2].Kind != "lease" || ce.Blockers[2].ID != "lse_small" || ce.Blockers[2].VRAMMB != 1000 {
+		t.Fatalf("third blocker = %+v", ce.Blockers[2])
+	}
+	for i := 1; i < len(ce.Blockers); i++ {
+		if ce.Blockers[i-1].VRAMMB < ce.Blockers[i].VRAMMB {
+			t.Fatalf("blockers not sorted desc: %+v", ce.Blockers)
+		}
+	}
+}
+
+func TestEvictorCapacityErrorMultiGPUDedup(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	collector := collectorFunc(func(ctx context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 20470, VRAMFreeMB: 20470}
+		g1 := telemetry.GPUDevice{Index: 1, Vendor: "nvidia", VRAMTotalMB: 20470, VRAMFreeMB: 20470}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 40940, VRAMFreeMB: 40940,
+			GPUs: []telemetry.GPUDevice{g0, g1}, MemTotalMB: 65536, MemAvailableMB: 49152,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	hostWide := Blocker{Kind: "lease", ID: "lse_host", Owner: "host", VRAMMB: 20000, State: "held"}
+	local := Blocker{Kind: "lease", ID: "lse_0", Owner: "job0", VRAMMB: 1000, State: "held"}
+	evictor.SetLeaseBlockersByGPU(func(gpu string) []Blocker {
+		out := []Blocker{hostWide}
+		if gpu == "0" {
+			out = append(out, local)
+		}
+		return out
+	})
+	evictor.SetLeaseReserveByGPU(func(gpu string) int64 {
+		switch gpu {
+		case "0":
+			return 21000
+		case "1":
+			return 20000
+		case "0,1":
+			return 41000
+		default:
+			return 20000
+		}
+	})
+	_, err := evictor.Admit(context.Background(), AdmissionRequest{ModelID: "new", GPU: "0,1", VRAMMB: 5000, Priority: manager.PriorityAPI})
+	var ce *CapacityError
+	if !errors.As(err, &ce) {
+		t.Fatalf("error = %T (%v), want *CapacityError", err, err)
+	}
+	if len(ce.GPUs) != 2 || ce.GPUs[0] != "0" || ce.GPUs[1] != "1" {
+		t.Fatalf("GPUs = %v, want [0 1]", ce.GPUs)
+	}
+	counts := map[string]int{}
+	for _, b := range ce.Blockers {
+		counts[b.Kind+":"+b.ID]++
+	}
+	if counts["lease:lse_host"] != 1 {
+		t.Fatalf("host-wide lease count = %d, want 1 (all=%+v)", counts["lease:lse_host"], ce.Blockers)
+	}
+	if counts["lease:lse_0"] != 1 {
+		t.Fatalf("local lease count = %d, want 1 (all=%+v)", counts["lease:lse_0"], ce.Blockers)
+	}
+	if len(ce.Blockers) != 2 {
+		t.Fatalf("blockers = %+v, want 2", ce.Blockers)
+	}
+}
+
+func TestEvictorCapacityErrorBarePathAndRAM(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	collector := collectorFunc(func(ctx context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 4096, VRAMFreeMB: 4096}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 4096, VRAMFreeMB: 4096,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 1024,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	// need > totalMB is a bare-sentinel fail-fast path.
+	_, err := evictor.Admit(context.Background(), AdmissionRequest{ModelID: "impossible", GPU: "0", VRAMMB: 10000, Priority: manager.PriorityAPI})
+	var ce *CapacityError
+	if !errors.As(err, &ce) || ce.Kind != "vram" || ce.RequiredMB != 10000 || ce.FreeMB != 4096 {
+		t.Fatalf("impossible fit error = %T %+v err=%v", err, ce, err)
+	}
+	if !errors.Is(err, ErrInsufficientVRAM) || errors.Is(err, ErrInsufficientRAM) {
+		t.Fatalf("errors.Is compatibility wrong for %v", err)
+	}
+
+	// RAM fail-fast path.
+	_, err = evictor.Admit(context.Background(), AdmissionRequest{ModelID: "ram", GPU: "0", VRAMMB: 1024, HostRAMMB: 4096, Priority: manager.PriorityAPI})
+	ce = nil
+	if !errors.As(err, &ce) || ce.Kind != "ram" || ce.RequiredMB != 4096 || ce.FreeMB != 1024 {
+		t.Fatalf("RAM error = %T %+v err=%v", err, ce, err)
+	}
+	if !errors.Is(err, ErrInsufficientRAM) || errors.Is(err, ErrInsufficientVRAM) {
+		t.Fatalf("errors.Is RAM compatibility wrong for %v", err)
+	}
+}
+
+func TestEvictorResolveTargetsErrorStaysPlainSentinel(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	collector := collectorFunc(func(ctx context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 4096, VRAMFreeMB: 4096}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 4096, VRAMFreeMB: 4096,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 49152,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	_, err := evictor.Admit(context.Background(), AdmissionRequest{ModelID: "new", GPU: "5", VRAMMB: 1024, Priority: manager.PriorityAPI})
+	if !errors.Is(err, ErrInsufficientVRAM) {
+		t.Fatalf("error = %v, want ErrInsufficientVRAM", err)
+	}
+	var ce *CapacityError
+	if errors.As(err, &ce) {
+		t.Fatalf("resolveTargets config error unexpectedly became CapacityError: %+v", ce)
+	}
+	if err == nil || !stringsContains(err.Error(), "GPU index 5 not found") {
+		t.Fatalf("error = %v, want wrapped config detail", err)
+	}
+}
+
+func stringsContains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

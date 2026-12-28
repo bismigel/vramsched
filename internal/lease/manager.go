@@ -335,6 +335,24 @@ func (m *Manager) ReservedVRAMMB() int64 {
 	return m.ReservedVRAMMBForGPU("")
 }
 
+func isHostWideGPULabel(label string) bool {
+	g := strings.TrimSpace(label)
+	return g == "" || g == "all" || g == "__all__"
+}
+
+// activeOnGPULocked reports whether ent reserves VRAM on the given GPU label.
+// A host-wide query label matches every lease; a host-wide lease matches every
+// GPU.
+func activeOnGPULocked(ent *entry, hostWide bool, want []string) bool {
+	if hostWide {
+		return true
+	}
+	if isHostWideGPULabel(ent.lease.GPU) {
+		return true
+	}
+	return gpuLabelsOverlap(want, splitGPULabel(ent.lease.GPU))
+}
+
 // ReservedVRAMMBForGPU sums VRAM reserved on the given GPU label. A label of
 // "", "all", or "__all__" returns the host-wide total. Leases without a GPU
 // label count as host-wide reservations.
@@ -342,27 +360,39 @@ func (m *Manager) ReservedVRAMMBForGPU(gpu string) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.purgeExpiredLocked(m.now().UTC())
-	g := strings.TrimSpace(gpu)
-	if g == "" || g == "all" || g == "__all__" {
-		var total int64
-		for _, ent := range m.leases {
-			total += ent.lease.VRAMMB
-		}
-		return total
-	}
-	want := splitGPULabel(g)
+	hostWide := isHostWideGPULabel(gpu)
+	want := splitGPULabel(gpu)
 	var total int64
 	for _, ent := range m.leases {
-		lg := strings.TrimSpace(ent.lease.GPU)
-		if lg == "" || lg == "all" || lg == "__all__" {
-			total += ent.lease.VRAMMB
-			continue
-		}
-		if gpuLabelsOverlap(want, splitGPULabel(lg)) {
+		if activeOnGPULocked(ent, hostWide, want) {
 			total += ent.lease.VRAMMB
 		}
 	}
 	return total
+}
+
+// ActiveByGPU returns active leases reserving VRAM on the given GPU label,
+// using the same resolution semantics as ReservedVRAMMBForGPU: "", "all", or
+// "__all__" returns all leases, and host-wide leases match every GPU.
+func (m *Manager) ActiveByGPU(gpuLabel string) []Lease {
+	m.mu.Lock()
+	m.purgeExpiredLocked(m.now().UTC())
+	hostWide := isHostWideGPULabel(gpuLabel)
+	want := splitGPULabel(gpuLabel)
+	out := make([]Lease, 0)
+	for _, ent := range m.leases {
+		if activeOnGPULocked(ent, hostWide, want) {
+			out = append(out, copyLease(ent.lease))
+		}
+	}
+	m.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 // ReservedVRAMByGPU returns active lease reservations grouped by GPU label

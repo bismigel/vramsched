@@ -1,0 +1,33 @@
+version: 2
+
+project_name: vramsched
+
+builds:
+  - id: main
+    main: ./cmd/scheduler
+    binary: vramsched
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
+
+archives:
+  - formats: [tar.gz]
+    name_template: "vramsched_{{.Os}}_{{.Arch}}"
+
+checksum:
+  name_template: checksums.txt
+
+release:
+  github:
+    owner: bismigel
+    repo: vramsched
+
+changelog:
+  use: github

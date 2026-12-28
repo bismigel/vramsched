@@ -1,7 +1,7 @@
 ---
 id: T23
 title: Hot reload surface — endpoint, proxy map swap, mode reconcile, SIGHUP
-status: draft
+status: ready
 depends: T20 T17 T16
 delegation: split
 wave: 6
@@ -15,17 +15,20 @@ streams keep streaming; leases stay held.
 - D19 + D26. T20's `App.Reload`, typed errors, `ModeState` interface, `SetReloadSource`, `SetReloadHook` and
   T19's `config.Diff` are on the base. **Split task**: orchestrator proves the live stream+lease survival.
 - `internal/proxy/reload.go` (new): `POST /api/v1/admin/reload` registered in Handler() with the SAME admin
-  middleware as /status. Body ignored. Calls `app.Reload(r.Context())` via a narrow interface
-  (`Reloader interface { Reload(ctx) (*app.ReloadResult, error) }` — avoid an app import cycle: define the
-  result/error mapping against the exported typed errors with errors.As). Response mapping:
-  - success → 200 `{reloaded:true, added:[], removed:[], updated:[], unchanged:n}` (arrays always present,
-    D26.9);
-  - ErrReloadInProgress → 409 code `reload_in_progress`; ErrDemoConfig → 409 `demo_config`;
-    ErrReloadUnavailable → 409 `reload_unavailable`; ErrReloadInvalidConfig → 409 `reload_invalid_config`
-    (message includes the parse error); ErrReloadConflicts → 409 `reload_conflict` with
-    `details.conflicts:[{subject,field,reason,state}]` (omitempty field/state); ErrReloadDriver → 409
-    `reload_driver_error` naming the model. All via writeAPIErrorDetails, type `invalid_request_error`,
-    message `config reload rejected` (success message not needed).
+  middleware as /status (`admin := p.requireAdminAuth`). Body ignored.
+  **No app import (import cycle: app imports proxy).** Define proxy-owned contract types in reload.go:
+  `type ReloadResult struct { Reloaded bool; Added, Removed, Updated []string; Unchanged int }` and
+  `type ReloadError struct { Code, Message string; Conflicts []config.Conflict }` (config is a leaf package
+  both import — no cycle). The handler calls an injected `p.reloadFn func(context.Context) (*ReloadResult,
+  *ReloadError)` set via `Options.ReloadFn` (or a `SetReloadFn` setter). app.Build wires reloadFn: it calls
+  App.Reload and maps the app typed errors to ReloadError codes (errors.As happens in app, which may import
+  proxy). Handler response mapping:
+  - success → 200 `{reloaded:true, added:[], removed:[], updated:[], unchanged:n}` (arrays always present);
+  - ReloadError.Code → 409 via writeAPIErrorDetails, type `invalid_request_error`, message `config reload
+    rejected` (or ReloadError.Message), code = Code, details.conflicts when present. Codes: reload_in_progress,
+    demo_config, reload_unavailable, reload_invalid_config, reload_conflict, reload_driver_error. Hook errors
+    arrive as reload_conflict with subject "reload" (T20 maps them so; there is NO ErrReloadApply).
+  - reloadFn nil → 409 reload_unavailable.
 - `internal/proxy/proxy.go`: config-derived maps (modelSelector, modelVRAM, modelAliases, modelUpstream,
   modelGPU, modelPinned, modelAPIKey, modelDefaultParams) move behind ONE `atomic.Pointer[configMaps]` struct;
   every reader loads once per request (canonicalModel, aliasesFor, handleModels, handleModelGet, the
@@ -36,11 +39,15 @@ streams keep streaming; leases stay held.
   auto_wake/alias; preserve active option (Diff guarantees survival; `off` always survives); add new modes at
   default (no auto-wake on reload); delete removed modes; rebuild modelToMode/identifier maps; then
   saveModeStateFile with the FULL new map (existing temp+rename pattern; surviving selections kept, new
-  defaults written, removed dropped — D26.6). Expose `ActiveOption(name)`/`Switching(name)` for the ModeState
-  interface (RLock). Mid-switch modes are rejected by Diff (D26.5) — reconcile never sees one, but assert
-  defensively (skip + error if switching flipped between Diff and apply → whole reload 409 via hook error;
-  document the tiny race window and re-check under modeMu).
-- `cmd/scheduler/main.go`: runServe calls `app.SetReloadSource(configPath, cfg.Demo)` after Build; a DEDICATED
+  defaults written, removed dropped — D26.6). **saveModeStateFile takes p.modeMu.RLock internally — do NOT
+  call it while holding p.modeMu.Lock (deadlock).** Build the reconciled state snapshot under modeMu.Lock,
+  release the lock, then call saveModeStateFile with that snapshot. Expose `ActiveOption(name)`/`Switching(name)` for the ModeState
+  interface (RLock). The mid-switch re-check happens in App.Reload BEFORE ApplyReload (D27.3); if a mode
+  nonetheless flipped to switching between that check and reconcile, **skip that mode's update and keep its
+  old entry — no error** (the hook is infallible by construction; the mode picks up the new config on the next
+  reload).
+- `cmd/scheduler/main.go`: runServe calls `application.SetReloadSource(configPath, cfg.Demo)` after Build
+  (the app variable is named `application`); a DEDICATED
   `signal.Notify(ch, syscall.SIGHUP)` goroutine (NOT NotifyContext — SIGHUP must not shut down, scout-verified)
   calls app.Reload with a background ctx and logs the summary or the conflicts via slog; never exits the daemon.
 - node-agent: untouched (no reload source → endpoint 409 reload_unavailable if ever registered).
@@ -55,7 +62,9 @@ streams keep streaming; leases stay held.
 - `cmd/scheduler/main.go`
 
 ## Touches
-- `internal/app/app.go`: ONLY the Build-time hook/ModeState registration lines (T20 owns the rest).
+- `internal/app/app.go`: ONLY the Build-time wiring of `Options.ReloadFn` (mapping App.Reload typed errors to
+  proxy.ReloadError codes), `SetModeState(p)` and `SetReloadHook(p.reconcileAndSwap)` registrations. T20 owns
+  the rest of app.go.
 - Keep PR #8 switching progress/ETA and T15 SSE paths intact; existing mode-gate/auth tests pass.
 
 ## Acceptance

@@ -23,6 +23,7 @@ import (
 	"github.com/bismigel/vramsched/internal/lease"
 	"github.com/bismigel/vramsched/internal/manager"
 	"github.com/bismigel/vramsched/internal/obs"
+	"github.com/bismigel/vramsched/internal/scheduler"
 	"github.com/bismigel/vramsched/internal/telemetry"
 )
 
@@ -1089,4 +1090,365 @@ func TestProxyBackendAPIKeyInjectionAndStrip(t *testing.T) {
 	if got := seenAuth["pinned-nokey"]; got != "" {
 		t.Fatalf("no-key backend received Authorization = %q, want empty (must not leak client token)", got)
 	}
+}
+
+type testCollectorFunc func(context.Context) (telemetry.Snapshot, error)
+
+func (f testCollectorFunc) Collect(ctx context.Context) (telemetry.Snapshot, error) {
+	return f(ctx)
+}
+
+type failingLeaseCapacity struct {
+	err error
+}
+
+func (f failingLeaseCapacity) EnsureFree(ctx context.Context, vramMB int64, exclude string) error {
+	return f.err
+}
+
+func (f failingLeaseCapacity) EnsureFreeForGPU(ctx context.Context, gpu string, vramMB, hostRAMMB int64, priority, exclude string) (string, error) {
+	return "", f.err
+}
+
+type apiErrorEnvelope struct {
+	Error struct {
+		Message string         `json:"message"`
+		Type    string         `json:"type"`
+		Code    string         `json:"code"`
+		Param   *any           `json:"param"`
+		Details map[string]any `json:"details"`
+	} `json:"error"`
+}
+
+func decodeAPIError(t *testing.T, resp *http.Response) apiErrorEnvelope {
+	t.Helper()
+	defer resp.Body.Close()
+	var env apiErrorEnvelope
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	return env
+}
+
+func findDetailBlocker(t *testing.T, details map[string]any, kind, id string) map[string]any {
+	t.Helper()
+	raw, ok := details["blockers"].([]any)
+	if !ok {
+		t.Fatalf("details.blockers = %#v, want array", details["blockers"])
+	}
+	for _, item := range raw {
+		bm, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("blocker = %#v, want object", item)
+		}
+		if bm["kind"] == kind && bm["id"] == id {
+			return bm
+		}
+	}
+	t.Fatalf("blocker %s/%s not found in %#v", kind, id, raw)
+	return nil
+}
+
+func TestErrorDetailsInferenceInsufficientCapacityHeldLease(t *testing.T) {
+	mock := newMockDriver(t, "new-model", driver.MockOptions{VRAMRequiredMB: 5000})
+	mgr, _, srv := newProxyHarness(t, Options{}, manager.ModelOptions{
+		Driver: mock, IdleTTL: time.Minute, StartupTimeout: time.Second, GPU: "0",
+	})
+	collector := testCollectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 20470, VRAMFreeMB: 20470}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 20470, VRAMFreeMB: 20470,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 49152,
+		}, nil
+	})
+	evictor := scheduler.NewEvictor(mgr, scheduler.EvictorOptions{
+		Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	evictor.SetModelGPUResolver(mgr.ModelGPU)
+	evictor.SetLeaseReserveByGPU(func(gpu string) int64 {
+		if gpu == "0" {
+			return 18000
+		}
+		return 0
+	})
+	evictor.SetLeaseBlockersByGPU(func(gpu string) []scheduler.Blocker {
+		if gpu == "0" {
+			return []scheduler.Blocker{{Kind: "lease", ID: "lse_held", Owner: "alice", VRAMMB: 18000, State: "held"}}
+		}
+		return nil
+	})
+	mgr.SetAdmitter(evictor)
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"new-model","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	env := decodeAPIError(t, resp)
+	if env.Error.Type != "service_unavailable" || env.Error.Code != "insufficient_capacity" {
+		t.Fatalf("type/code = %q/%q", env.Error.Type, env.Error.Code)
+	}
+	wantMsg := "GPU 0: need 5000 MB, 2470 MB free; blocked by lease lse_held (holder alice, 18000 MB)"
+	if env.Error.Message != wantMsg {
+		t.Fatalf("message = %q, want %q", env.Error.Message, wantMsg)
+	}
+	d := env.Error.Details
+	if d["model"] != "new-model" || d["gpu"] != "0" || d["required_mb"] != float64(5000) || d["free_mb"] != float64(2470) {
+		t.Fatalf("details = %#v", d)
+	}
+	b := findDetailBlocker(t, d, "lease", "lse_held")
+	if b["owner"] != "alice" || b["vram_mb"] != float64(18000) || b["state"] != "held" {
+		t.Fatalf("lease blocker = %#v", b)
+	}
+}
+
+func TestErrorDetailsInferenceInsufficientCapacityPinnedModel(t *testing.T) {
+	pinned, err := driver.NewPinnedDriver(driver.PinnedOptions{
+		ID: "whisper", Endpoint: "http://127.0.0.1:1", VRAMRequiredMB: 8000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := newMockDriver(t, "new-model", driver.MockOptions{VRAMRequiredMB: 5000})
+	mgr, _, srv := newProxyHarness(t, Options{},
+		manager.ModelOptions{Driver: pinned, IdleTTL: time.Minute, StartupTimeout: time.Second, GPU: "0"},
+		manager.ModelOptions{Driver: mock, IdleTTL: time.Minute, StartupTimeout: time.Second, GPU: "0"},
+	)
+	collector := testCollectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 8192, VRAMUsedMB: 8000, VRAMFreeMB: 192}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 8192, VRAMUsedMB: 8000, VRAMFreeMB: 192,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 49152,
+		}, nil
+	})
+	evictor := scheduler.NewEvictor(mgr, scheduler.EvictorOptions{
+		Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	evictor.SetModelGPUResolver(mgr.ModelGPU)
+	mgr.SetAdmitter(evictor)
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"new-model","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	env := decodeAPIError(t, resp)
+	if env.Error.Type != "service_unavailable" || env.Error.Code != "insufficient_capacity" {
+		t.Fatalf("type/code = %q/%q", env.Error.Type, env.Error.Code)
+	}
+	if !strings.Contains(env.Error.Message, "blocked by model whisper") {
+		t.Fatalf("message = %q, want pinned model named", env.Error.Message)
+	}
+	d := env.Error.Details
+	if d["model"] != "new-model" || d["gpu"] != "0" || d["required_mb"] != float64(5000) || d["free_mb"] != float64(192) {
+		t.Fatalf("details = %#v", d)
+	}
+	b := findDetailBlocker(t, d, "model", "whisper")
+	if b["vram_mb"] != float64(8000) || b["state"] != "Active" {
+		t.Fatalf("pinned blocker = %#v", b)
+	}
+	if _, ok := b["owner"]; ok {
+		t.Fatalf("pinned blocker should omit empty owner: %#v", b)
+	}
+}
+
+func TestErrorDetailsInferenceInsufficientCapacityExternalResidual(t *testing.T) {
+	mock := newMockDriver(t, "new-model", driver.MockOptions{VRAMRequiredMB: 5000})
+	mgr, _, srv := newProxyHarness(t, Options{}, manager.ModelOptions{
+		Driver: mock, IdleTTL: time.Minute, StartupTimeout: time.Second, GPU: "0",
+	})
+	collector := testCollectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 20470, VRAMUsedMB: 16000, VRAMFreeMB: 4470}
+		return telemetry.Snapshot{
+			GPUVendor: "nvidia", GPUAvailable: true, VRAMTotalMB: 20470, VRAMUsedMB: 16000, VRAMFreeMB: 4470,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 49152,
+		}, nil
+	})
+	evictor := scheduler.NewEvictor(mgr, scheduler.EvictorOptions{
+		Collector: collector, PollInterval: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	evictor.SetModelGPUResolver(mgr.ModelGPU)
+	mgr.SetAdmitter(evictor)
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"new-model","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	env := decodeAPIError(t, resp)
+	if env.Error.Type != "service_unavailable" || env.Error.Code != "insufficient_capacity" {
+		t.Fatalf("type/code = %q/%q", env.Error.Type, env.Error.Code)
+	}
+	if !strings.Contains(env.Error.Message, "blocked by external usage") {
+		t.Fatalf("message = %q, want external residual named", env.Error.Message)
+	}
+	d := env.Error.Details
+	b := findDetailBlocker(t, d, "external", "external")
+	if b["vram_mb"] != float64(16000) {
+		t.Fatalf("external blocker = %#v", b)
+	}
+	if _, ok := b["owner"]; ok {
+		t.Fatalf("external blocker should omit empty owner: %#v", b)
+	}
+	if _, ok := b["state"]; ok {
+		t.Fatalf("external blocker should omit empty state: %#v", b)
+	}
+}
+
+func TestErrorDetailsQueueFullAndRetryAfter(t *testing.T) {
+	mock := newMockDriver(t, "capped-details", driver.MockOptions{WakeDelay: 250 * time.Millisecond})
+	_, _, srv := newProxyHarness(t, Options{MaxQueueDepth: 1}, manager.ModelOptions{
+		Driver: mock, IdleTTL: time.Minute, StartupTimeout: 2 * time.Second, MaxQueueDepth: 1,
+	})
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"capped-details","messages":[]}`))
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		resp, err := http.Get(srv.URL + "/status")
+		if err == nil {
+			var st statusResponse
+			_ = json.NewDecoder(resp.Body).Decode(&st)
+			resp.Body.Close()
+			if len(st.Models) == 1 && st.Models[0].State == driver.StateStarting {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("model never reached Starting")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"capped-details","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra != "5" {
+		t.Fatalf("Retry-After = %q, want 5", ra)
+	}
+	env := decodeAPIError(t, resp)
+	if env.Error.Type != "rate_limit_error" || env.Error.Code != "rate_limit_exceeded" {
+		t.Fatalf("type/code = %q/%q", env.Error.Type, env.Error.Code)
+	}
+	if !strings.Contains(env.Error.Message, "model queue is full") {
+		t.Fatalf("message = %q", env.Error.Message)
+	}
+	d := env.Error.Details
+	if d["model"] != "capped-details" || d["max_queue_depth"] != float64(1) {
+		t.Fatalf("details = %#v", d)
+	}
+	<-firstDone
+}
+
+func TestErrorDetailsLeaseCreateInsufficientCapacity(t *testing.T) {
+	ce := &scheduler.CapacityError{
+		Kind:       "vram",
+		GPUs:       []string{"0"},
+		RequiredMB: 8192,
+		FreeMB:     1234,
+		Blockers: []scheduler.Blocker{
+			{Kind: "lease", ID: "lease-abc", Owner: "qlora", VRAMMB: 4096, State: "held"},
+		},
+	}
+	leases := lease.NewManager(failingLeaseCapacity{err: ce}, 5*time.Minute, time.Hour)
+	_, _, srv := newProxyHarness(t, Options{Leases: leases})
+	resp, err := http.Post(srv.URL+"/v1/leases", "application/json",
+		strings.NewReader(`{"vram_mb":8192,"holder":"job-b","gpu":"0"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	env := decodeAPIError(t, resp)
+	if env.Error.Type != "service_unavailable" || env.Error.Code != "insufficient_capacity" {
+		t.Fatalf("type/code = %q/%q", env.Error.Type, env.Error.Code)
+	}
+	wantMsg := "GPU 0: need 8192 MB, 1234 MB free; blocked by lease lease-abc (holder qlora, 4096 MB)"
+	if env.Error.Message != wantMsg {
+		t.Fatalf("message = %q, want %q", env.Error.Message, wantMsg)
+	}
+	d := env.Error.Details
+	if d["lease_request"] != "job-b" || d["gpu"] != "0" || d["required_mb"] != float64(8192) || d["free_mb"] != float64(1234) {
+		t.Fatalf("details = %#v", d)
+	}
+	b := findDetailBlocker(t, d, "lease", "lease-abc")
+	if b["owner"] != "qlora" || b["vram_mb"] != float64(4096) || b["state"] != "held" {
+		t.Fatalf("lease blocker = %#v", b)
+	}
+}
+
+func TestErrorDetailsSSEErrorFrameCarriesDetails(t *testing.T) {
+	mock := newMockDriver(t, "sse-details", driver.MockOptions{WakeDelay: 400 * time.Millisecond})
+	mgr, _, srv := newProxyHarness(t, Options{SSEKeepaliveInterval: 40 * time.Millisecond, MaxQueueDepth: 1},
+		manager.ModelOptions{Driver: mock, IdleTTL: time.Minute, StartupTimeout: 2 * time.Second, MaxQueueDepth: 1})
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"sse-details","messages":[]}`))
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		snap, _ := mgr.ModelSnapshot("sse-details")
+		if snap.State == driver.StateStarting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("model never reached Starting")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"sse-details","stream":true,"messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want committed 200", resp.StatusCode)
+	}
+	errs := parseSSEErrorPayloads(t, string(bodyBytes))
+	if len(errs) != 1 {
+		t.Fatalf("error frames = %d, want 1; body=%q", len(errs), bodyBytes)
+	}
+	e := errs[0].Error
+	if e.Type != "rate_limit_error" || e.Code != "rate_limit_exceeded" {
+		t.Fatalf("error frame = %+v", e)
+	}
+	if e.Details["model"] != "sse-details" || e.Details["max_queue_depth"] != float64(1) {
+		t.Fatalf("details = %#v", e.Details)
+	}
+	if e.Details["retry_after_seconds"] != float64(5) {
+		t.Fatalf("details.retry_after_seconds = %#v", e.Details["retry_after_seconds"])
+	}
+	<-firstDone
 }

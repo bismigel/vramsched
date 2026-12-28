@@ -530,6 +530,7 @@ func (p *Proxy) resolveRequestModel(requested string) (string, *modeAccessError)
 				errType:    "service_unavailable",
 				code:       "mode_off",
 				retryAfter: "5",
+				details:    map[string]any{"mode": me.name},
 			}
 		}
 		return me.options[me.activeOption], nil
@@ -548,15 +549,22 @@ func (p *Proxy) resolveRequestModel(requested string) (string, *modeAccessError)
 					errType:    "service_unavailable",
 					code:       "mode_off",
 					retryAfter: "5",
+					details:    map[string]any{"mode": me.name},
 				}
 			}
 			activeModel := me.options[me.activeOption]
 			if activeModel != requested {
 				return "", &modeAccessError{
 					status:  http.StatusConflict,
-					message: fmt.Sprintf("model %q belongs to mode %q (active: %q -> %q); switch the mode first", requested, me.name, me.activeOption, activeModel),
+					message: fmt.Sprintf("model %q is not the active option of mode %q (active: %q)", requested, me.name, me.activeOption),
 					errType: "conflict",
 					code:    "mode_inactive_model",
+					details: map[string]any{
+						"mode":            me.name,
+						"requested_model": requested,
+						"active_option":   me.activeOption,
+						"active_model":    activeModel,
+					},
 				}
 			}
 		}

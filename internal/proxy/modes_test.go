@@ -498,3 +498,75 @@ func TestProxyModeSwitchingProgressAndETA(t *testing.T) {
 		t.Fatalf("second switch to glimmer status = %d, want 200", code)
 	}
 }
+
+func TestErrorDetailsModeInactiveAndOff(t *testing.T) {
+	qwen := newMockDriver(t, "qwen-model", driver.MockOptions{})
+	glimmer := newMockDriver(t, "glimmer-model", driver.MockOptions{})
+	_, _, srv := newProxyHarness(t, Options{
+		Modes: []ModeDef{{
+			Name: "a4500", Alias: "local-a4500", Default: "qwen",
+			Options: map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+		}},
+	},
+		manager.ModelOptions{Driver: qwen, IdleTTL: time.Minute, StartupTimeout: time.Second},
+		manager.ModelOptions{Driver: glimmer, IdleTTL: time.Minute, StartupTimeout: time.Second},
+	)
+
+	// Direct request for an inactive option: 409 with mode details and the
+	// existing mode_inactive_model code.
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"glimmer-model","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("inactive option status = %d, want 409", resp.StatusCode)
+	}
+	env := decodeAPIError(t, resp)
+	if env.Error.Type != "conflict" || env.Error.Code != "mode_inactive_model" {
+		t.Fatalf("type/code = %q/%q", env.Error.Type, env.Error.Code)
+	}
+	wantMsg := `model "glimmer-model" is not the active option of mode "a4500" (active: "qwen")`
+	if env.Error.Message != wantMsg {
+		t.Fatalf("message = %q, want %q", env.Error.Message, wantMsg)
+	}
+	d := env.Error.Details
+	if d["mode"] != "a4500" || d["requested_model"] != "glimmer-model" ||
+		d["active_option"] != "qwen" || d["active_model"] != "qwen-model" {
+		t.Fatalf("details = %#v", d)
+	}
+
+	// Turn the mode off, then request through the mode alias and via the
+	// (inactive) model id; both get 503 mode_off with details.mode.
+	resp, err = http.Post(srv.URL+"/api/v1/modes/a4500", "application/json", strings.NewReader(`{"option":"off"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mode off status = %d, want 200", resp.StatusCode)
+	}
+	for _, model := range []string{"local-a4500", "glimmer-model"} {
+		resp, err = http.Post(srv.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"`+model+`","messages":[]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("%s while mode off status = %d, want 503", model, resp.StatusCode)
+		}
+		if ra := resp.Header.Get("Retry-After"); ra != "5" {
+			t.Fatalf("%s while mode off Retry-After = %q, want 5", model, ra)
+		}
+		env = decodeAPIError(t, resp)
+		if env.Error.Type != "service_unavailable" || env.Error.Code != "mode_off" {
+			t.Fatalf("%s type/code = %q/%q", model, env.Error.Type, env.Error.Code)
+		}
+		if !strings.Contains(env.Error.Message, `mode "a4500"`) || !strings.Contains(env.Error.Message, "off") {
+			t.Fatalf("%s message = %q", model, env.Error.Message)
+		}
+		if len(env.Error.Details) != 1 || env.Error.Details["mode"] != "a4500" {
+			t.Fatalf("%s details = %#v", model, env.Error.Details)
+		}
+	}
+}

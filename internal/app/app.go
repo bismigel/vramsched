@@ -213,6 +213,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		SafetyMarginMB:        cfg.Scheduler.SafetyMarginMB,
 		MaxJSONBodyBytes:      cfg.Server.MaxJSONBodyMB << 20,
 		MaxMultipartBodyBytes: cfg.Server.MaxMultipartBodyMB << 20,
+		MaxQueueDepth:         cfg.Scheduler.MaxQueueDepth,
 		CentralOnly:           cfg.Cluster.CentralOnly,
 		Auth: proxy.AuthOptions{
 			APIKeys:      readAPIKeysEnv(cfg.Server.Auth.APIKeysEnv),

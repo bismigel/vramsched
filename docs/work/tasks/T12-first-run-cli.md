@@ -1,7 +1,7 @@
 ---
 id: T12
 title: First-run CLI — version, serve --demo, init
-status: ready
+status: done
 depends: T11
 delegation: worker
 wave: 2

@@ -1,7 +1,7 @@
 ---
 id: T14
 title: GoReleaser binaries, release workflow, docker-compose quickstart
-status: ready
+status: done
 depends: none
 delegation: worker
 wave: 1

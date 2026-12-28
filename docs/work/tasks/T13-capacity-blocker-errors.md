@@ -1,7 +1,7 @@
 ---
 id: T13
 title: Typed capacity errors naming GPU blockers
-status: ready
+status: done
 depends: none
 delegation: worker
 wave: 1

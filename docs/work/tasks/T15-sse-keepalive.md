@@ -1,7 +1,7 @@
 ---
 id: T15
 title: SSE keepalive while waking
-status: ready
+status: done
 depends: T11 T13
 delegation: worker
 wave: 2

@@ -1,7 +1,7 @@
 ---
 id: T19
 title: Reload diff library — atomic plan or named conflicts
-status: draft
+status: done
 depends: T11
 delegation: worker
 wave: 3
@@ -29,21 +29,26 @@ with zero runtime side effects. T20 wires it into the app.
      `reflect.DeepEqual` on the structs (durations compare as values). Any difference → Conflict{Subject: section,
      Reason: "requires restart"}. (Config.Demo excluded — yaml:"-" and both sides come from files.)
   2. Per-model **hard** fields: Engine, Endpoint, Command, Env, GPU, VramMB, HostRAMMB, Pinned, NodeSelector,
-     HealthPath, StartupTimeout, ShutdownTimeout, Mock, K8sPod (DeepEqual per field; slices/maps order-insensitive
-     for maps, order-sensitive for command/args). Changed hard field requires live state Unloaded AND inFlight==0
+     HealthPath, StartupTimeout, ShutdownTimeout, Mock, K8sPod (DeepEqual per field; maps order-insensitive,
+     command/args order-sensitive; `args` exists only inside K8sPod — there is no top-level Args field),
+     **ReloadOnUnknownSleep** (D26.1). Changed hard field requires live state Unloaded AND inFlight==0
      AND queued==0, else Conflict{Subject: model, Field, Reason: "hard change requires Unloaded", State}.
   3. **Soft** fields (Aliases, UpstreamModel, DefaultParams, IdleTTL, SleepL2TTL, Warmup, APIKeyEnv):
      always allowed → ModelChange{Kind:"soft"} (or "hard" when hard fields changed legally).
-     `ReloadOnUnknownSleep` is **HARD** (D26.1 — no live driver setter).
   4. Removal: live state must be Unloaded, inFlight==0, queued==0, AND the model must not be referenced by any
-     option of the NEW modes map → else Conflict.
+     option of the NEW modes map. Violations → Conflict{Subject: model, Field: "state", Reason: "removal requires
+     Unloaded", State: live state} and/or Conflict{Subject: model, Field: "modes", Reason: "still referenced by a
+     mode option", State: ""} — emit BOTH when both apply (collect every conflict).
+     `live(id)` returning ok=false → Conflict{Subject: model, Field: "state", Reason: "model not found in manager"}
+     (reject, never assume Unloaded).
   5. Addition: ModelChange{Kind:"add"} (driver build feasibility is T20's pre-flight, not Diff's).
-  6. Modes: any mode with `switching(name)==true` → Conflict{Subject: mode, Field: "switching", Reason: "mode
-     switch in flight; retry after it completes"} (D26.5). Active option (from `activeOption(name)`) must exist
-     in the NEW options map, else Conflict{Subject: mode, Field: "active_option", Reason: "active option removed;
-     switch to off first"}; `off` ALWAYS survives option-set changes (D26.6). Mode removal with active ≠ off →
-     same conflict; removal while off → allowed. New modes: Kind add. Option/default/keep_warm/auto_wake/alias
-     changes: Kind update.
+  6. Modes: checks run only for modes present in OLD (new modes skip active-option/switching checks and start at
+     default). Any mode with `switching(name)==true` → Conflict{Subject: mode, Field: "switching", Reason: "mode
+     switch in flight; retry after it completes"} (D26.5). Active option (from `activeOption(name)`; "" for an
+     existing mode is treated as "off") must exist in the NEW options map, else Conflict{Subject: mode,
+     Field: "active_option", Reason: "active option removed; switch to off first"}; `off` ALWAYS survives
+     option-set changes (D26.6). Mode removal with active ≠ off → same conflict; removal while off → allowed.
+     New modes: Kind add. Option/default/keep_warm/auto_wake/alias changes: Kind update.
   7. Identical models count into Unchanged.
 - Conflict JSON shape (D26.9): {subject, field, reason, state} — field/state omitempty; section conflicts use
   the section name as subject with empty field; `updated` in the plan covers soft AND hard changes.
@@ -69,7 +74,8 @@ with zero runtime side effects. T20 wires it into the app.
   removal of referenced model → conflict; removal unreferenced+Unloaded → allowed; add; active-option removal →
   conflict; multiple conflicts collected in one pass; identical configs → empty plan + Unchanged count;
   determinism (same input → same order); mid-switch mode conflict; `off` survives option changes; removal
-  while off allowed; ReloadOnUnknownSleep treated as hard.
+  while off allowed; ReloadOnUnknownSleep treated as hard; live ok=false rejected; removal emits both conflicts
+  when state and mode-reference both block; new modes skip active-option checks; "" active option treated as off.
 
 ## Orchestrator checks
 - Orchestrator: review rule table against D19 line by line.

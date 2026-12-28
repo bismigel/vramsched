@@ -1,0 +1,214 @@
+{
+  "tasks": {
+    "T01": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "3a27278ccb1ea8310d63aaca54235f468c108f398ada4b56bbf6d86e5c2f11f2",
+      "issue": 10,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/10"
+    },
+    "T02": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "767704759bd76b8d77dc5e3478ddfbb9089bd2b506cf2aa0f37c15130ebca443",
+      "issue": 11,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/11"
+    },
+    "T03": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "ce1c845137414041fe3b3af8f9ddc64ab54c7f4b723ee0336536c7df8c5f63dc",
+      "issue": 12,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/12"
+    },
+    "T04": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "64d600a70ae2b10ed2be7b67c6fa8f173409aa7c8cde3b3a65d4853a2c355ac4",
+      "issue": 13,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/13"
+    },
+    "T05": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "57a863c4a1234b511ec0fe5cc02b2a1b61ddc87f9e6eaab7f0aabf3bf0a12bf9",
+      "issue": 14,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/14"
+    },
+    "T06": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "c4f4066dfecb2d33ce414545d18b2404a8ce3e157d9fc118d5fe031890f25efc",
+      "issue": 15,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/15"
+    },
+    "T07": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "8698a54e36a02b5d0b8dcfeb6cb2d6961a16fd3e889547e4efab2aa99d4eb630",
+      "issue": 16,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/16"
+    },
+    "T08": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "eaec65badf501c2fefbc17cda629cb69449291b9674e633560a8302f9cc1bf17",
+      "issue": 17,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/17"
+    },
+    "T09": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "bd8fb861085b645efb71375bebcf614c8dc2dd1c80684d2aae3a68eb659c958d",
+      "issue": 18,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/18"
+    },
+    "T10": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "cb5ff3283e4a1224d209f6da12e4a29e03d08b36f947ef6021b6e6f58cc6b82c",
+      "issue": 19,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/19"
+    },
+    "T11": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "98968fa72e3fc85f6fca005b774b254db2b4ad3da7eb96c885398ece4dbfdea7",
+      "issue": 20,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/20"
+    },
+    "T12": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "9b947e061831d68ff481ad7d8b3de5428eb36fcdddf8da9c422d90372ada7c65",
+      "issue": 21,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/21"
+    },
+    "T13": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "babc2912a0d01756823f77e501dbc331997e7c7aca4fcb4a7c0fae6cc7ffd039",
+      "issue": 22,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/22"
+    },
+    "T14": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "28620fa145063ab413e75171fa45833eba997890c2e7a0cceb66b4eb132cb050",
+      "issue": 23,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/23"
+    },
+    "T15": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "377f68cdc11cd25e99d9917a6b757efc0f2ca9ec1d75ecb235826f377e8d85ac",
+      "issue": 24,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/24"
+    },
+    "T16": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "b36f608f1d4325a50adcb57b62d433f3a05d71d9d5805c2164d2f46bc74b834e",
+      "issue": 25,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/25"
+    },
+    "T17": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "21557bd7c63588374a037bb5801661892c831154ba9974012b92bf51d5935332",
+      "issue": 26,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/26"
+    },
+    "T18": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "6e86ec6507abda9b700185bb04dda89e4ea6054ee95fd48ec049d56bdd2a825f",
+      "hash": "deed4fc0d639cdfa3d0a4794203aa85636a1f446ce951336f5181d92e58edcd0",
+      "issue": 27,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/27"
+    },
+    "T19": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "5cfde8e2cb0df335929c5b3e00149233e3f2b25b5b7db28931f778c2a88b20a1",
+      "issue": 28,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/28"
+    },
+    "T20": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "11cd3093a367e7a27de3e8624f0b51dfb51aa28cb94d08d4cfa97271f9997764",
+      "issue": 29,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/29"
+    },
+    "T21": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "5a15015cde95b9c103f9a0a2d3b5d2193b7382b0916128fe2df73ee1bb63c859",
+      "issue": 30,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/30"
+    },
+    "T22": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "1b5e1edc4ffb03648c34ef3404aff9fb1bcad26cf1c3cc5731806be1672f63c8",
+      "issue": 31,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/31"
+    },
+    "T23": {
+      "artifact_url": "",
+      "artifact_id": "",
+      "artifact_version": "",
+      "context_hash": "",
+      "hash": "22e87dd39b5a1cd278e29bbff13a991933fadfd6d6830d6a9c71e21f03c2133e",
+      "issue": 32,
+      "issue_url": "https://github.com/bismigel/vramsched/issues/32"
+    }
+  },
+  "provider": "github",
+  "forge_url": "https://api.github.com",
+  "repo": "bismigel/vramsched"
+}

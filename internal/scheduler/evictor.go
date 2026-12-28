@@ -30,6 +30,43 @@ var (
 	ErrAdmissionAborted = errors.New("scheduler: admission aborted")
 )
 
+// Blocker identifies a resource holder preventing admission.
+// Kind is one of "lease", "model", or "external".
+type Blocker struct {
+	Kind   string `json:"kind"`
+	ID     string `json:"id"`
+	Owner  string `json:"owner"`
+	VRAMMB int64  `json:"vram_mb"`
+	State  string `json:"state"`
+}
+
+// CapacityError describes a fail-fast capacity shortage together with the
+// blockers holding the GPU memory. Kind is "vram" or "ram".
+type CapacityError struct {
+	Kind       string    `json:"kind"`
+	GPUs       []string  `json:"gpus"`
+	RequiredMB int64     `json:"required_mb"`
+	FreeMB     int64     `json:"free_mb"`
+	Blockers   []Blocker `json:"blockers,omitempty"`
+}
+
+// Error preserves the legacy sentinel wording so existing callers and proxies
+// keep seeing the same message.
+func (e *CapacityError) Error() string {
+	if e.Kind == "ram" {
+		return ErrInsufficientRAM.Error()
+	}
+	return ErrInsufficientVRAM.Error()
+}
+
+// Unwrap maps the typed error back to the legacy sentinel.
+func (e *CapacityError) Unwrap() error {
+	if e.Kind == "ram" {
+		return ErrInsufficientRAM
+	}
+	return ErrInsufficientVRAM
+}
+
 // EvictorOptions configures VRAM admission and LRU eviction.
 type EvictorOptions struct {
 	Collector              telemetry.Collector
@@ -73,9 +110,10 @@ type Evictor struct {
 	logger                 *slog.Logger
 	queue                  *gpuAdmissionQueue
 
-	leaseMu         sync.RWMutex
-	leaseReserve    func() int64
-	leaseReserveGPU func(string) int64
+	leaseMu          sync.RWMutex
+	leaseReserve     func() int64
+	leaseReserveGPU  func(string) int64
+	leaseBlockersGPU func(string) []Blocker
 
 	gpuMu    sync.RWMutex
 	modelGPU func(string) string
@@ -125,6 +163,15 @@ func (e *Evictor) SetLeaseReserveByGPU(fn func(gpu string) int64) {
 	e.leaseMu.Unlock()
 }
 
+// SetLeaseBlockersByGPU installs a callback returning active lease blockers on
+// a GPU label. It is best-effort: failures to populate blockers must never
+// block or fail admission.
+func (e *Evictor) SetLeaseBlockersByGPU(fn func(gpu string) []Blocker) {
+	e.leaseMu.Lock()
+	e.leaseBlockersGPU = fn
+	e.leaseMu.Unlock()
+}
+
 // SetModelGPUResolver installs a callback returning the configured or resolved
 // GPU spec for a model id.
 func (e *Evictor) SetModelGPUResolver(fn func(modelID string) string) {
@@ -162,6 +209,179 @@ func (e *Evictor) modelSpec(ms manager.ModelSnapshot) string {
 		}
 	}
 	return ""
+}
+
+func targetLabels(ti targetInfo) []string {
+	if len(ti.gpus) > 0 {
+		labels := make([]string, 0, len(ti.gpus))
+		for _, g := range ti.gpus {
+			labels = append(labels, strconv.Itoa(g.Index))
+		}
+		return labels
+	}
+	if ti.label != "" {
+		return []string{ti.label}
+	}
+	return []string{"__all__"}
+}
+
+func (e *Evictor) vramCapacityError(snap telemetry.Snapshot, ti targetInfo, req AdmissionRequest, requiredMB, freeMB int64) *CapacityError {
+	return &CapacityError{
+		Kind:       "vram",
+		GPUs:       targetLabels(ti),
+		RequiredMB: requiredMB,
+		FreeMB:     freeMB,
+		Blockers:   e.collectBlockers(snap, ti, req),
+	}
+}
+
+func (e *Evictor) ramCapacityError(req AdmissionRequest, snap telemetry.Snapshot, ti targetInfo) *CapacityError {
+	return &CapacityError{
+		Kind:       "ram",
+		GPUs:       targetLabels(ti),
+		RequiredMB: req.HostRAMMB + e.ramBufferMB,
+		FreeMB:     snap.MemAvailableMB,
+	}
+}
+
+func modelOccupiesVRAM(ms manager.ModelSnapshot) bool {
+	switch ms.State {
+	case driver.StateActive, driver.StateStarting, driver.StateStopping:
+		return true
+	}
+	return ms.Transition != "" && ms.State != driver.StateUnloaded &&
+		ms.State != driver.StateSleepingL1 && ms.State != driver.StateSleepingL2
+}
+
+// collectBlockers best-effort enumerates lease, model and external VRAM
+// holders on the target GPU(s), deduped, largest first. It must never block or
+// fail admission.
+func (e *Evictor) collectBlockers(snap telemetry.Snapshot, ti targetInfo, req AdmissionRequest) []Blocker {
+	e.leaseMu.RLock()
+	leaseFn := e.leaseBlockersGPU
+	e.leaseMu.RUnlock()
+
+	blockers := make([]Blocker, 0)
+	index := make(map[string]int)
+	add := func(b Blocker) {
+		key := b.Kind + "\x00" + b.ID
+		if i, ok := index[key]; ok {
+			if b.Kind == "external" {
+				blockers[i].VRAMMB += b.VRAMMB
+			}
+			return
+		}
+		index[key] = len(blockers)
+		blockers = append(blockers, b)
+	}
+
+	labels := targetLabels(ti)
+	leaseByLabel := make(map[string][]Blocker, len(labels))
+	for _, label := range labels {
+		if leaseFn == nil {
+			continue
+		}
+		lbs := leaseFn(label)
+		leaseByLabel[label] = lbs
+		for _, b := range lbs {
+			add(b)
+		}
+	}
+
+	// Model blockers: pinned, in-flight, starting/stopping, or
+	// min_active_duration-protected active models on the target GPU(s).
+	cooldownBound := e.minActiveDuration > 0 && req.Priority != manager.PriorityInteractive
+	now := time.Now()
+	for _, ms := range e.manager.Snapshots() {
+		if ms.ID == req.ModelID {
+			continue
+		}
+		if !modelMatchesTargets(e.modelSpec(ms), snap.GPUs, ti.gpus) {
+			continue
+		}
+		if ms.VRAMRequiredMB <= 0 {
+			continue
+		}
+		isBlocker := ms.Pinned || ms.InFlight > 0 || ms.Transition != "" ||
+			ms.State == driver.StateStarting || ms.State == driver.StateStopping
+		if !isBlocker && cooldownBound && ms.State == driver.StateActive &&
+			now.Sub(ms.StateSince) < e.minActiveDuration {
+			isBlocker = true
+		}
+		if !isBlocker {
+			continue
+		}
+		add(Blocker{
+			Kind:   "model",
+			ID:     ms.ID,
+			Owner:  "",
+			VRAMMB: ms.VRAMRequiredMB,
+			State:  string(ms.State),
+		})
+	}
+
+	// External residual: telemetry used minus model VRAM minus lease VRAM on
+	// each target GPU.
+	if len(ti.gpus) > 0 {
+		for _, g := range ti.gpus {
+			label := strconv.Itoa(g.Index)
+			one := targetInfoFromGPUs([]telemetry.GPUDevice{g}, snap.GPUs)
+			var modelSum int64
+			for _, ms := range e.manager.Snapshots() {
+				if !modelOccupiesVRAM(ms) {
+					continue
+				}
+				if !modelMatchesTargets(e.modelSpec(ms), snap.GPUs, one.gpus) {
+					continue
+				}
+				modelSum += ms.VRAMRequiredMB
+			}
+			var leaseSum int64
+			if leaseFn != nil {
+				for _, b := range leaseByLabel[label] {
+					leaseSum += b.VRAMMB
+				}
+			} else {
+				leaseSum = e.reservedMBForLabel(label)
+			}
+			if residual := g.VRAMUsedMB - modelSum - leaseSum; residual > 0 {
+				add(Blocker{Kind: "external", ID: "external", Owner: "", VRAMMB: residual, State: ""})
+			}
+		}
+	} else {
+		var modelSum int64
+		for _, ms := range e.manager.Snapshots() {
+			if !modelOccupiesVRAM(ms) {
+				continue
+			}
+			if !modelMatchesTargets(e.modelSpec(ms), snap.GPUs, ti.gpus) {
+				continue
+			}
+			modelSum += ms.VRAMRequiredMB
+		}
+		var leaseSum int64
+		if leaseFn != nil {
+			for _, b := range leaseFn(labels[0]) {
+				leaseSum += b.VRAMMB
+			}
+		} else {
+			leaseSum = e.reservedMBForLabel(labels[0])
+		}
+		if residual := snap.VRAMUsedMB - modelSum - leaseSum; residual > 0 {
+			add(Blocker{Kind: "external", ID: "external", Owner: "", VRAMMB: residual, State: ""})
+		}
+	}
+
+	sort.SliceStable(blockers, func(i, j int) bool {
+		if blockers[i].VRAMMB != blockers[j].VRAMMB {
+			return blockers[i].VRAMMB > blockers[j].VRAMMB
+		}
+		if blockers[i].Kind != blockers[j].Kind {
+			return blockers[i].Kind < blockers[j].Kind
+		}
+		return blockers[i].ID < blockers[j].ID
+	})
+	return blockers
 }
 
 func (e *Evictor) collect(ctx context.Context) (telemetry.Snapshot, error) {
@@ -300,7 +520,8 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 		if isAutoSpec(req.GPU) && len(snap.GPUs) > 1 {
 			chosen, ok := e.selectAutoGPU(snap, req, need)
 			if !ok {
-				return "", ErrInsufficientVRAM
+				ti = targetInfoFromGPUs(snap.GPUs, snap.GPUs)
+				return "", e.vramCapacityError(snap, ti, req, need, ti.freeMB)
 			}
 			ti = targetInfoFromGPUs([]telemetry.GPUDevice{chosen}, snap.GPUs)
 		} else {
@@ -327,7 +548,7 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 			return ti.label, nil
 		}
 		if need > ti.totalMB {
-			return "", ErrInsufficientVRAM
+			return "", e.vramCapacityError(snap, ti, req, need, available)
 		}
 
 		victim, target, cooldownSkipped := e.pickVictim(snap, req.ModelID, ti, req.Priority)
@@ -338,7 +559,7 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 				}
 				continue
 			}
-			return "", ErrInsufficientVRAM
+			return "", e.vramCapacityError(snap, ti, req, need, available)
 		}
 
 		beforeFree := ti.freeMB
@@ -637,14 +858,14 @@ func (e *Evictor) ensureHostRAM(ctx context.Context, req AdmissionRequest, snap 
 		}
 		victim := e.pickSleepingL1Victim(req.ModelID)
 		if victim == nil {
-			return ErrInsufficientRAM
+			return e.ramCapacityError(req, snap, ti)
 		}
 		target := driver.StateSleepingL2
 		if !e.manager.SupportsState(victim.ID, target) {
 			if e.manager.SupportsState(victim.ID, driver.StateUnloaded) {
 				target = driver.StateUnloaded
 			} else {
-				return ErrInsufficientRAM
+				return e.ramCapacityError(req, snap, ti)
 			}
 		}
 		spanCtx, span := obs.StartSpan(ctx, "scheduler.evict",
@@ -659,7 +880,7 @@ func (e *Evictor) ensureHostRAM(ctx context.Context, req AdmissionRequest, snap 
 			if errors.Is(err, manager.ErrBusy) || errors.Is(err, manager.ErrInFlight) ||
 				errors.Is(err, manager.ErrNotEvictable) || errors.Is(err, manager.ErrPinned) {
 				if time.Now().After(deadline) {
-					return ErrInsufficientRAM
+					return e.ramCapacityError(req, snap, ti)
 				}
 				if err := e.sleep(ctx); err != nil {
 					return err
@@ -684,7 +905,7 @@ func (e *Evictor) ensureHostRAM(ctx context.Context, req AdmissionRequest, snap 
 		}
 		snap = snap2
 		if snap.MemAvailableMB < needRAM && time.Now().After(deadline) {
-			return ErrInsufficientRAM
+			return e.ramCapacityError(req, snap, ti)
 		}
 	}
 	return nil

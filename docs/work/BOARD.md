@@ -5,38 +5,66 @@ Environment note for Go race tests on `malunggay-ai`:
 export PATH=/nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0/bin:$PATH
 ```
 
-## Wave 1 — Foundations (parallel)
+## v2 — Hardening & Feature Pack (all landed)
+T01–T09: see git history through PR #7 and `docs/plan/decisions.md` D1–D11. Task files archived in `tasks/`.
+
+## v3 — First-Run Experience & Adoption (decisions D12–D24)
+
+Planning pack: `docs/plan/{brief,scope,architecture,decisions}.md`, wireframe `docs/plan/wireframes/ui.html`,
+blueprint `floorplan/` (not committed). Base: `origin/main`; everything lands via PR (main protected).
+**Merge gate:** PR #8 (mode ETA) and #6 (pi multi-target) should merge before wave 3+ tasks touch `modes.go`.
+
+### Wave 1 — parallel foundations
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T01 | Per-GPU telemetry, mixed-vendor collection, AMD unit parsing, and TTL cache | worker | none | done | [T01-per-gpu-telemetry.md](tasks/T01-per-gpu-telemetry.md) |
-| T02 | Config schema extensions for per-GPU targeting, eviction tuning, aliases, limits, and auth | worker | none | done | [T02-config-schema-extensions.md](tasks/T02-config-schema-extensions.md) |
+| T10 | Land pending mode-ETA + OpenWebUI (PR #8) | orchestrator | none | done | [T10](tasks/T10-land-pending-eta.md) |
+| T11 | Config schema: templates + demo/sse fields (PR #34) | worker | none | ready | [T11](tasks/T11-config-templates-schema.md) |
+| T13 | Typed capacity errors naming blockers (PR #33) | worker | none | ready | [T13](tasks/T13-capacity-blocker-errors.md) |
+| T14 | GoReleaser + release workflow + compose (PR #35) | worker | none | ready | [T14](tasks/T14-release-compose.md) |
 
-## Wave 2 — Drivers & Core Scheduling
+### Wave 2
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T03 | Process crash detection, structured subprocess logging, and vllm_sleep hardening | worker | T01 T02 | done | [T03-driver-hardening.md](tasks/T03-driver-hardening.md) |
-| T04 | Per-GPU serialized admission, cross-model priority queue, pending VRAM, and fail-fast eviction | split | T01 T02 | done | [T04-per-gpu-admission-priority.md](tasks/T04-per-gpu-admission-priority.md) |
-| T06 | Native k8s_pod engine driver and k3s DaemonSet/Deployment fixes | worker | T02 | done | [T06-k8s-pod-driver-manifests.md](tasks/T06-k8s-pod-driver-manifests.md) |
+| T12 | First-run CLI: version / --demo / init | worker | T11 | draft | [T12](tasks/T12-first-run-cli.md) |
+| T15 | SSE keepalive + demo status flag | worker | T11 | draft | [T15](tasks/T15-sse-keepalive.md) |
 
-## Wave 3 — FSM Recovery, Multi-Node & Gateway
+### Wave 3 — parallel
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T05 | FSM crash recovery, RAM-aware idle sweeper, two-stage L2 TTL, orphan-wake abort, and queue cap | split | T02 T03 T04 | done | [T05-fsm-crash-recovery-sweeper.md](tasks/T05-fsm-crash-recovery-sweeper.md) |
-| T07 | Multi-node leases, per-GPU heartbeats, central placement fidelity, and immediate state push | worker | T01 T04 | done | [T07-multinode-leases-routing.md](tasks/T07-multinode-leases-routing.md) |
+| T16 | OpenAI error details naming blockers | worker | T13 T15 | draft | [T16](tasks/T16-error-details.md) |
+| T17 | status --watch | worker | T12 | draft | [T17](tasks/T17-status-watch.md) |
+| T19 | Reload diff library | worker | T11 | draft | [T19](tasks/T19-reload-diff.md) |
 
-## Wave 4 — Proxy Surface, Auth, Observability & Wiring
+### Wave 4
 | ID | Title | Delegation | Depends | Status | File |
 |---|---|---|---|---|---|
-| T08 | OpenAI API coverage, model aliases/rewriting, multipart cap, auth middleware, failover, and admin controls | split | T02 T05 T07 | done | [T08-gateway-api-aliases-auth.md](tasks/T08-gateway-api-aliases-auth.md) |
-| T09 | Race-free Prometheus collector, extended metrics, OTel status, full app wiring, CLI, and README | worker | T01 T02 T03 T04 T05 T06 T07 T08 | done | [T09-observability-wiring-cli.md](tasks/T09-observability-wiring-cli.md) |
+| T18 | Embedded /ui dashboard (visual) | worker | T15 T16 | draft | [T18](tasks/T18-embedded-ui.md) |
 
-## Dependency Graph
+### Wave 5
+| ID | Title | Delegation | Depends | Status | File |
+|---|---|---|---|---|---|
+| T20 | Hot reload core: manager ApplyReload + app orchestration | split | T19 T18 | draft | [T20](tasks/T20-hot-reload.md) |
 
+### Wave 6
+| ID | Title | Delegation | Depends | Status | File |
+|---|---|---|---|---|---|
+| T23 | Hot reload surface: endpoint, map swap, modes, SIGHUP | split | T20 T17 T16 | draft | [T23](tasks/T23-reload-surface.md) |
+
+### Wave 7
+| ID | Title | Delegation | Depends | Status | File |
+|---|---|---|---|---|---|
+| T21 | README split + docs/ deep dives | worker | T11–T20 T23 | draft | [T21](tasks/T21-readme-docs.md) |
+| T22 | Final prove + v0.3.0 release | orchestrator | T21 | draft | [T22](tasks/T22-final-release.md) |
+
+### Dependency graph
 ```text
-T01 ──┬──► T03 ──┐
-      ├──► T04 ──┼──► T05 ──┐
-      │     │    │          ├──► T08 ──┐
-      │     └────┼──► T07 ──┘          ├──► T09
-T02 ──┼──────────┤                     │
-      └──────────┴──► T06 ─────────────┘
+T11 ─┬─► T12 ─► T17 ──────────────────┐
+     ├─► T15 ─┬─► T16 ─┬─► T18 ─► T20 ─┼─► T23 ─► T21 ─► T22
+     │        │        │              │
+T13 ──────────┘        └──────────────┤
+T14 (independent)                     │
+T11 ─► T19 ───────────────────────────┘
 ```
+
+File-ownership chains (why waves serialize): `proxy.go` T15→T16→T18→T23 · `main.go` T12→T17→T23 ·
+`app.go` T13→T15→T18→T20→T23 · `modes.go` T16→T23 · `fsm.go` T20 only · `config.go` T11 only.

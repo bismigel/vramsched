@@ -352,21 +352,34 @@ func (m *Manager) ModelSnapshot(modelID string) (ModelSnapshot, bool) {
 	return model.snapshot(), true
 }
 
+// WakeBenchmark summarizes recent in-memory wake and warmup durations for a
+// model, used to estimate the remaining time of an in-progress wake.
+type WakeBenchmark struct {
+	Samples              int     `json:"samples"`
+	AverageSeconds       float64 `json:"average_seconds"`
+	WarmupSamples        int     `json:"warmup_samples,omitempty"`
+	AverageWarmupSeconds float64 `json:"average_warmup_seconds,omitempty"`
+}
+
 // ModelSnapshot is an immutable view of one model's state and counters.
 type ModelSnapshot struct {
-	ID                string            `json:"id"`
-	State             driver.State      `json:"state"`
-	Pinned            bool              `json:"pinned"`
-	InFlight          int64             `json:"in_flight"`
-	Queued            int               `json:"queued"`
-	Endpoint          string            `json:"endpoint,omitempty"`
-	GPU               string            `json:"gpu,omitempty"`
-	VRAMRequiredMB    int64             `json:"vram_required_mb"`
-	HostRAMRequiredMB int64             `json:"host_ram_required_mb"`
-	LastUsed          time.Time         `json:"last_used"`
-	StateSince        time.Time         `json:"state_since"`
-	Transition        string            `json:"transition,omitempty"`
-	NodeSelector      map[string]string `json:"node_selector,omitempty"`
+	ID                       string            `json:"id"`
+	State                    driver.State      `json:"state"`
+	Pinned                   bool              `json:"pinned"`
+	InFlight                 int64             `json:"in_flight"`
+	Queued                   int               `json:"queued"`
+	Endpoint                 string            `json:"endpoint,omitempty"`
+	GPU                      string            `json:"gpu,omitempty"`
+	VRAMRequiredMB           int64             `json:"vram_required_mb"`
+	HostRAMRequiredMB        int64             `json:"host_ram_required_mb"`
+	LastUsed                 time.Time         `json:"last_used"`
+	StateSince               time.Time         `json:"state_since"`
+	Transition               string            `json:"transition,omitempty"`
+	TransitionPhase          string            `json:"transition_phase,omitempty"`
+	TransitionStartedAt      *time.Time        `json:"transition_started_at,omitempty"`
+	TransitionPhaseStartedAt *time.Time        `json:"transition_phase_started_at,omitempty"`
+	WakeBenchmark            *WakeBenchmark    `json:"wake_benchmark,omitempty"`
+	NodeSelector             map[string]string `json:"node_selector,omitempty"`
 }
 
 // Snapshots returns snapshots of every model in configuration order.
@@ -488,10 +501,14 @@ type Model struct {
 	transition *transition
 	waiters    waiterQueue
 
-	inFlight   atomic.Int64
-	lastUsed   atomic.Int64
-	stateSince atomic.Int64
+	inFlight        atomic.Int64
+	lastUsed        atomic.Int64
+	stateSince      atomic.Int64
+	wakeDurations   []time.Duration
+	warmupDurations []time.Duration
 }
+
+const maxBenchmarkSamples = 8
 
 type transitionKind int
 
@@ -501,9 +518,12 @@ const (
 )
 
 type transition struct {
-	kind   transitionKind
-	from   driver.State
-	target driver.State
+	kind           transitionKind
+	from           driver.State
+	target         driver.State
+	startedAt      time.Time
+	phase          string
+	phaseStartedAt time.Time
 }
 
 // allowedTransitions is the strict FSM transition table.
@@ -629,29 +649,82 @@ func (m *Model) snapshot() ModelSnapshot {
 		gpu = m.gpu
 	}
 	trans := ""
+	phase := ""
+	var transStarted, phaseStarted *time.Time
 	if m.transition != nil {
 		if m.transition.kind == transitionWake {
 			trans = "wake"
 		} else {
 			trans = "sleep"
 		}
+		phase = m.transition.phase
+		if !m.transition.startedAt.IsZero() {
+			t := m.transition.startedAt
+			transStarted = &t
+		}
+		if !m.transition.phaseStartedAt.IsZero() {
+			t := m.transition.phaseStartedAt
+			phaseStarted = &t
+		}
+	}
+	var bench *WakeBenchmark
+	if len(m.wakeDurations) > 0 {
+		bench = &WakeBenchmark{
+			Samples:        len(m.wakeDurations),
+			AverageSeconds: avgDurationSeconds(m.wakeDurations),
+		}
+		if len(m.warmupDurations) > 0 {
+			bench.WarmupSamples = len(m.warmupDurations)
+			bench.AverageWarmupSeconds = avgDurationSeconds(m.warmupDurations)
+		}
 	}
 	m.mu.Unlock()
 	return ModelSnapshot{
-		ID:                m.id,
-		State:             state,
-		Pinned:            m.driver.IsPinned(),
-		InFlight:          m.inFlight.Load(),
-		Queued:            queued,
-		Endpoint:          endpoint,
-		GPU:               gpu,
-		VRAMRequiredMB:    m.driver.VRAMRequiredMB(),
-		HostRAMRequiredMB: m.driver.HostRAMRequiredMB(),
-		LastUsed:          time.Unix(0, m.lastUsed.Load()),
-		StateSince:        time.Unix(0, m.stateSince.Load()),
-		Transition:        trans,
-		NodeSelector:      cloneSelector(m.nodeSelector),
+		ID:                       m.id,
+		State:                    state,
+		Pinned:                   m.driver.IsPinned(),
+		InFlight:                 m.inFlight.Load(),
+		Queued:                   queued,
+		Endpoint:                 endpoint,
+		GPU:                      gpu,
+		VRAMRequiredMB:           m.driver.VRAMRequiredMB(),
+		HostRAMRequiredMB:        m.driver.HostRAMRequiredMB(),
+		LastUsed:                 time.Unix(0, m.lastUsed.Load()),
+		StateSince:               time.Unix(0, m.stateSince.Load()),
+		Transition:               trans,
+		TransitionPhase:          phase,
+		TransitionStartedAt:      transStarted,
+		TransitionPhaseStartedAt: phaseStarted,
+		WakeBenchmark:            bench,
+		NodeSelector:             cloneSelector(m.nodeSelector),
 	}
+}
+
+func avgDurationSeconds(samples []time.Duration) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	var total time.Duration
+	for _, d := range samples {
+		total += d
+	}
+	return total.Seconds() / float64(len(samples))
+}
+
+func appendSampleLocked(samples []time.Duration, d time.Duration) []time.Duration {
+	samples = append(samples, d)
+	if len(samples) > maxBenchmarkSamples {
+		samples = samples[len(samples)-maxBenchmarkSamples:]
+	}
+	return samples
+}
+
+func (m *Model) setTransitionPhaseLocked(op *transition, phase string) {
+	if m.transition != op {
+		return
+	}
+	op.phase = phase
+	op.phaseStartedAt = time.Now().UTC()
 }
 
 func (m *Model) maxPriorityLocked() Priority {
@@ -739,7 +812,14 @@ func (m *Model) dispatchLocked() {
 		m.grantWaitersLocked()
 	case driver.StateUnloaded, driver.StateSleepingL1, driver.StateSleepingL2:
 		// Start exactly one wake goroutine for all queued waiters.
-		op := &transition{kind: transitionWake, from: m.state}
+		now := time.Now().UTC()
+		op := &transition{
+			kind:           transitionWake,
+			from:           m.state,
+			startedAt:      now,
+			phase:          "admission",
+			phaseStartedAt: now,
+		}
 		m.transition = op
 		parent := context.Background()
 		for _, w := range m.waiters.items {
@@ -875,19 +955,36 @@ func (m *Model) runWake(op *transition, parent context.Context) {
 	}
 	m.mu.Unlock()
 
+	m.mu.Lock()
+	m.setTransitionPhaseLocked(op, "starting")
+	m.mu.Unlock()
+
 	endpoint, err := m.driver.Acquire(ctx)
+	warmupElapsed := time.Duration(0)
 	if err == nil && m.warmup != nil {
+		m.mu.Lock()
+		m.setTransitionPhaseLocked(op, "warmup")
+		m.mu.Unlock()
+		warmupStart := time.Now()
 		if werr := m.warmup(parent, endpoint); werr != nil {
 			m.logger.Warn("model warmup failed; proceeding to active",
 				"model", m.id, "endpoint", endpoint, "error", werr)
 		}
+		warmupElapsed = time.Since(warmupStart)
 	}
-	m.metrics.ObserveSwap(m.id, "wake", time.Since(start).Seconds())
+	wakeElapsed := time.Since(start)
+	m.metrics.ObserveSwap(m.id, "wake", wakeElapsed.Seconds())
 
 	m.mu.Lock()
 	if m.transition != op {
 		m.mu.Unlock()
 		return
+	}
+	if err == nil {
+		m.wakeDurations = appendSampleLocked(m.wakeDurations, wakeElapsed)
+		if m.warmup != nil {
+			m.warmupDurations = appendSampleLocked(m.warmupDurations, warmupElapsed)
+		}
 	}
 	m.transition = nil
 	if err != nil {
@@ -961,7 +1058,15 @@ func (m *Model) evict(ctx context.Context, target driver.State) error {
 		m.mu.Unlock()
 		return fmt.Errorf("%w: state %s", ErrNotEvictable, from)
 	}
-	op := &transition{kind: transitionSleep, from: from, target: target}
+	now := time.Now().UTC()
+	op := &transition{
+		kind:           transitionSleep,
+		from:           from,
+		target:         target,
+		startedAt:      now,
+		phase:          "evicting",
+		phaseStartedAt: now,
+	}
 	m.transition = op
 	if target == driver.StateUnloaded {
 		if err := m.transitionStateLocked(driver.StateStopping); err != nil {

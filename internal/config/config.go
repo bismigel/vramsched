@@ -67,13 +67,17 @@ func (d Duration) MarshalYAML() (any, error) { return d.String(), nil }
 
 // Config is the top-level vramsched configuration.
 type Config struct {
-	Server        ServerConfig          `yaml:"server"`
-	Observability ObservabilityConfig   `yaml:"observability"`
-	Telemetry     TelemetryConfig       `yaml:"telemetry"`
-	Scheduler     SchedulerConfig       `yaml:"scheduler"`
-	Cluster       ClusterConfig         `yaml:"cluster"`
-	Models        []ModelConfig         `yaml:"models"`
-	Modes         map[string]ModeConfig `yaml:"modes"`
+	Server        ServerConfig           `yaml:"server"`
+	Observability ObservabilityConfig    `yaml:"observability"`
+	Telemetry     TelemetryConfig        `yaml:"telemetry"`
+	Scheduler     SchedulerConfig        `yaml:"scheduler"`
+	Cluster       ClusterConfig          `yaml:"cluster"`
+	Templates     map[string]ModelConfig `yaml:"templates"`
+	Models        []ModelConfig          `yaml:"models"`
+	Modes         map[string]ModeConfig  `yaml:"modes"`
+	// Demo marks an in-memory demo configuration injected by serve --demo.
+	// It is intentionally not representable in YAML; a demo: key is rejected.
+	Demo bool `yaml:"-"`
 }
 
 // ModeConfig describes a switchable set of mutually exclusive models (for
@@ -113,12 +117,13 @@ type AuthConfig struct {
 
 // ServerConfig configures the HTTP listener.
 type ServerConfig struct {
-	ListenAddr         string     `yaml:"listen_addr"`
-	ReadHeaderTimeout  Duration   `yaml:"read_header_timeout"`
-	ShutdownTimeout    Duration   `yaml:"shutdown_timeout"`
-	MaxJSONBodyMB      int64      `yaml:"max_json_body_mb"`
-	MaxMultipartBodyMB int64      `yaml:"max_multipart_body_mb"`
-	Auth               AuthConfig `yaml:"auth"`
+	ListenAddr           string     `yaml:"listen_addr"`
+	ReadHeaderTimeout    Duration   `yaml:"read_header_timeout"`
+	ShutdownTimeout      Duration   `yaml:"shutdown_timeout"`
+	MaxJSONBodyMB        int64      `yaml:"max_json_body_mb"`
+	MaxMultipartBodyMB   int64      `yaml:"max_multipart_body_mb"`
+	SSEKeepaliveInterval Duration   `yaml:"sse_keepalive_interval"`
+	Auth                 AuthConfig `yaml:"auth"`
 }
 
 // ObservabilityConfig configures logs, metrics, and trace export.
@@ -246,6 +251,7 @@ type WarmupConfig struct {
 type ModelConfig struct {
 	Name                 string            `yaml:"name"`
 	Engine               EngineType        `yaml:"engine"`
+	Template             string            `yaml:"template"`
 	Pinned               bool              `yaml:"pinned"`
 	Endpoint             string            `yaml:"endpoint"`
 	Command              []string          `yaml:"command"`
@@ -326,6 +332,10 @@ func Parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("decode trailing yaml: %w", err)
 	}
 
+	if err := cfg.resolveTemplates(); err != nil {
+		return nil, err
+	}
+
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -351,6 +361,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Server.MaxMultipartBodyMB == 0 {
 		c.Server.MaxMultipartBodyMB = 256
+	}
+	if !c.Server.SSEKeepaliveInterval.IsSet() {
+		c.Server.SSEKeepaliveInterval = NewDuration(5 * time.Second)
 	}
 
 	if c.Telemetry.GPU == "" {
@@ -490,6 +503,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.MaxMultipartBodyMB <= 0 {
 		return errors.New("server.max_multipart_body_mb must be > 0")
+	}
+	if c.Server.SSEKeepaliveInterval.Duration() < 0 {
+		return errors.New("server.sse_keepalive_interval must be >= 0")
 	}
 	if c.Server.Auth.APIKeysEnv != "" && !envVarNameRe.MatchString(c.Server.Auth.APIKeysEnv) {
 		return fmt.Errorf("server.auth.api_keys_env %q must be an environment variable name (e.g. VRAMSCHED_API_KEYS)", c.Server.Auth.APIKeysEnv)

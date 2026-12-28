@@ -16,8 +16,18 @@ func TestLoadExampleConfig(t *testing.T) {
 	if cfg.Server.ListenAddr != ":8080" {
 		t.Errorf("listen_addr = %q, want :8080", cfg.Server.ListenAddr)
 	}
-	if len(cfg.Models) != 4 {
-		t.Fatalf("len(models) = %d, want 4", len(cfg.Models))
+	if len(cfg.Models) != 5 {
+		t.Fatalf("len(models) = %d, want 5", len(cfg.Models))
+	}
+	if cfg.Server.SSEKeepaliveInterval.Duration() != 5*time.Second {
+		t.Errorf("sse_keepalive_interval = %v, want 5s", cfg.Server.SSEKeepaliveInterval)
+	}
+	podModel := cfg.Models[4]
+	if podModel.Name != "qwen2.5-7b-cuda-pod" || podModel.Template != "llama-cuda-pod" {
+		t.Fatalf("pod model = %+v", podModel)
+	}
+	if podModel.K8sPod == nil || podModel.K8sPod.Image != "ghcr.io/ggml-org/llama.cpp:server-cuda" || podModel.K8sPod.RuntimeClass != "nvidia" || len(podModel.K8sPod.VolumeMounts) != 1 {
+		t.Fatalf("resolved k8s_pod = %+v", podModel.K8sPod)
 	}
 	if !cfg.Models[3].Pinned {
 		t.Error("pinned engine model should have Pinned == true")

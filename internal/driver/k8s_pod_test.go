@@ -435,3 +435,203 @@ func TestK8sPodDriverResourcesAndAdoptRunning(t *testing.T) {
 		t.Fatalf("expected 0 pod creations when adopting running pod, got %d", len(api.manifests))
 	}
 }
+
+func TestK8sPodDriverResourceClaims(t *testing.T) {
+	d, err := NewK8sPodDriver(K8sPodOptions{
+		ID:            "dra-model",
+		Namespace:     "default",
+		PodName:       "vramsched-dra",
+		Image:         "vllm:latest",
+		ContainerPort: 8000,
+		ResourceClaims: []K8sResourceClaim{
+			{Name: "gpu-claim", ResourceClaimName: "my-gpu-claim"},
+			{Name: "high-mem", ResourceClaimTemplateName: "high-mem-template"},
+		},
+		Requests:     map[string]string{"nvidia.com/gpu": "1"},
+		Limits:       map[string]string{"memory": "18Gi"},
+		APIServerURL: "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := d.buildPodManifest()
+	spec := manifest["spec"].(map[string]any)
+	claims, ok := spec["resourceClaims"].([]map[string]any)
+	if !ok {
+		t.Fatalf("missing resourceClaims in pod spec: %+v", spec)
+	}
+	if len(claims) != 2 {
+		t.Fatalf("resourceClaims count = %d, want 2", len(claims))
+	}
+
+	// First claim: direct ResourceClaim reference
+	if claims[0]["name"] != "gpu-claim" || claims[0]["resourceClaimName"] != "my-gpu-claim" {
+		t.Fatalf("claim[0] = %+v, want name=gpu-claim resourceClaimName=my-gpu-claim", claims[0])
+	}
+	if _, hasRequest := claims[0]["request"]; hasRequest {
+		t.Fatalf("claim[0] should not have request: %+v", claims[0])
+	}
+	if _, hasTemplate := claims[0]["resourceClaimTemplateName"]; hasTemplate {
+		t.Fatalf("claim[0] should not have resourceClaimTemplateName: %+v", claims[0])
+	}
+
+	// Second claim: ResourceClaimTemplate reference
+	if claims[1]["name"] != "high-mem" || claims[1]["resourceClaimTemplateName"] != "high-mem-template" {
+		t.Fatalf("claim[1] = %+v, want name=high-mem resourceClaimTemplateName=high-mem-template", claims[1])
+	}
+	if _, hasRequest := claims[1]["resourceClaimName"]; hasRequest {
+		t.Fatalf("claim[1] should not have resourceClaimName: %+v", claims[1])
+	}
+
+	// Container-level resources.claims must also be present (D29).
+	containers := spec["containers"].([]map[string]any)
+	res, ok := containers[0]["resources"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing container resources: %+v", containers[0])
+	}
+	cclaims, ok := res["claims"].([]map[string]any)
+	if !ok || len(cclaims) != 2 {
+		t.Fatalf("container resources.claims = %+v, want 2 entries", res["claims"])
+	}
+	if cclaims[0]["name"] != "gpu-claim" || cclaims[1]["name"] != "high-mem" {
+		t.Fatalf("container claims = %+v, want name-only entries in order", cclaims)
+	}
+	for _, c := range cclaims {
+		if _, hasRequest := c["request"]; hasRequest {
+			t.Fatalf("container claim must be name-only per T25: %+v", c)
+		}
+	}
+	// Classic requests/limits are preserved alongside claims (T25).
+	reqs, ok := res["requests"].(map[string]string)
+	if !ok || reqs["nvidia.com/gpu"] != "1" {
+		t.Fatalf("requests not preserved alongside claims: %+v", res)
+	}
+	lims, ok := res["limits"].(map[string]string)
+	if !ok || lims["memory"] != "18Gi" {
+		t.Fatalf("limits not preserved alongside claims: %+v", res)
+	}
+}
+
+func TestK8sPodDriverNoResourceClaimsOmitsField(t *testing.T) {
+	d, err := NewK8sPodDriver(K8sPodOptions{
+		ID:            "no-dra",
+		Namespace:     "default",
+		PodName:       "vramsched-nodra",
+		Image:         "vllm:latest",
+		ContainerPort: 8000,
+		APIServerURL:  "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := d.buildPodManifest()
+	spec := manifest["spec"].(map[string]any)
+	if _, ok := spec["resourceClaims"]; ok {
+		t.Fatalf("resourceClaims should be omitted when empty: %+v", spec["resourceClaims"])
+	}
+	containers := spec["containers"].([]map[string]any)
+	if res, ok := containers[0]["resources"].(map[string]any); ok {
+		if _, hasClaims := res["claims"]; hasClaims {
+			t.Fatalf("container resources.claims should be omitted when empty: %+v", res)
+		}
+	}
+}
+
+func TestK8sPodDriverResourceClaimsCreatePodBody(t *testing.T) {
+	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer healthSrv.Close()
+
+	api := newMockK8sAPI()
+	api.onGet = func(p *mockPodState) {
+		if p.gets >= 2 && p.phase == "Pending" {
+			p.phase = "Running"
+			p.podIP = "10.0.0.7"
+		}
+	}
+	k8sSrv := httptest.NewServer(api)
+	defer k8sSrv.Close()
+
+	d, err := NewK8sPodDriver(K8sPodOptions{
+		ID:              "dra-body",
+		Namespace:       "default",
+		PodName:         "vramsched-dra-body",
+		Image:           "vllm:latest",
+		ContainerPort:   8000,
+		StartupTimeout:  2 * time.Second,
+		ShutdownTimeout: time.Second,
+		HealthPath:      "/health",
+		HealthInterval:  10 * time.Millisecond,
+		ResourceClaims: []K8sResourceClaim{
+			{Name: "gpu", ResourceClaimName: "my-gpu-claim"},
+			{Name: "high-mem", ResourceClaimTemplateName: "high-mem-template"},
+		},
+		Requests:        map[string]string{"nvidia.com/gpu": "1"},
+		APIServerURL:    k8sSrv.URL,
+		APIClient:       k8sSrv.Client(),
+		HealthClient:    healthSrv.Client(),
+		EndpointBuilder: func(podIP string, port int) string { return healthSrv.URL },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := d.Acquire(ctx); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+
+	// The createPod request body must carry the DRA shape settled in T25.
+	api.mu.Lock()
+	manifests := append([]map[string]any(nil), api.manifests...)
+	api.mu.Unlock()
+	if len(manifests) != 1 {
+		t.Fatalf("manifests = %d, want 1", len(manifests))
+	}
+	spec := manifests[0]["spec"].(map[string]any)
+	claimsRaw, ok := spec["resourceClaims"].([]any)
+	if !ok || len(claimsRaw) != 2 {
+		t.Fatalf("pod resourceClaims = %+v, want 2 entries", spec["resourceClaims"])
+	}
+	c0 := claimsRaw[0].(map[string]any)
+	if c0["name"] != "gpu" || c0["resourceClaimName"] != "my-gpu-claim" {
+		t.Fatalf("claim[0] = %+v, want name=gpu resourceClaimName=my-gpu-claim", c0)
+	}
+	if _, hasRequest := c0["request"]; hasRequest {
+		t.Fatalf("claim[0] must use resourceClaimName, not request: %+v", c0)
+	}
+	c1 := claimsRaw[1].(map[string]any)
+	if c1["name"] != "high-mem" || c1["resourceClaimTemplateName"] != "high-mem-template" {
+		t.Fatalf("claim[1] = %+v", c1)
+	}
+	containers := spec["containers"].([]any)
+	container := containers[0].(map[string]any)
+	res, ok := container["resources"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing container resources: %+v", container)
+	}
+	cclaims, ok := res["claims"].([]any)
+	if !ok || len(cclaims) != 2 {
+		t.Fatalf("container resources.claims = %+v, want 2 entries", res["claims"])
+	}
+	cc0 := cclaims[0].(map[string]any)
+	if cc0["name"] != "gpu" {
+		t.Fatalf("container claim[0] = %+v", cc0)
+	}
+	if _, hasRequest := cc0["request"]; hasRequest {
+		t.Fatalf("container claim must be name-only: %+v", cc0)
+	}
+	reqs, ok := res["requests"].(map[string]any)
+	if !ok || reqs["nvidia.com/gpu"] != "1" {
+		t.Fatalf("classic requests not preserved: %+v", res)
+	}
+
+	if err := d.Release(ctx, StateUnloaded); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+}

@@ -290,9 +290,10 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 			AdminToken:   readTokenEnv(cfg.Server.Auth.AdminTokenEnv),
 			ClusterToken: readTokenEnv(cfg.Cluster.AuthTokenEnv),
 		},
-		MetricsPath:          cfg.Observability.MetricsPath,
-		SSEKeepaliveInterval: cfg.Server.SSEKeepaliveInterval.Duration(),
-		Demo:                 cfg.Demo,
+		MetricsPath:            cfg.Observability.MetricsPath,
+		SSEKeepaliveInterval:   cfg.Server.SSEKeepaliveInterval.Duration(),
+		Demo:                   cfg.Demo,
+		HideInactiveModeModels: cfg.Server.HideInactiveModeModels,
 	})
 	mgr.SetIdleExempt(p.IsModelIdleExempt)
 	_ = ctx
@@ -703,6 +704,13 @@ func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(
 			requests = cloneMap(kp.Resources.Requests)
 			limits = cloneMap(kp.Resources.Limits)
 		}
+		resourceClaims := make([]driver.K8sResourceClaim, 0, len(kp.ResourceClaims))
+		for _, rc := range kp.ResourceClaims {
+			resourceClaims = append(resourceClaims, driver.K8sResourceClaim{
+				Name: rc.Name, ResourceClaimName: rc.ResourceClaimName,
+				ResourceClaimTemplateName: rc.ResourceClaimTemplateName,
+			})
+		}
 		return driver.NewK8sPodDriver(driver.K8sPodOptions{
 			ID:                mc.Name,
 			Namespace:         kp.Namespace,
@@ -722,6 +730,7 @@ func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(
 			VolumeMounts:      mounts,
 			Requests:          requests,
 			Limits:            limits,
+			ResourceClaims:    resourceClaims,
 			AdoptRunning:      kp.AdoptRunningEnabled(),
 			GPUEnvVar:         kp.GPUEnvVar,
 			GPUEnvValue:       gpuEnvValue,

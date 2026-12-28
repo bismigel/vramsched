@@ -8,7 +8,7 @@ Strict YAML: unknown fields, duplicate model names, invalid engine-specific opti
 
 Important top-level sections:
 
-- `server`: listen address, header/shutdown timeouts, `max_json_body_mb` (default 32), `max_multipart_body_mb` (default 256), `sse_keepalive_interval` (default `5s`; `0s` disables SSE keepalives and restores legacy blocking behavior), optional env-name `auth` (`api_keys_env`, `admin_token_env`)
+- `server`: listen address, header/shutdown timeouts, `max_json_body_mb` (default 32), `max_multipart_body_mb` (default 256), `sse_keepalive_interval` (default `5s`; `0s` disables SSE keepalives and restores legacy blocking behavior), `hide_inactive_mode_models` (default `false`; when true, `/v1/models` omits inactive mode option models and their aliases and public mode objects expose only the active option), optional env-name `auth` (`api_keys_env`, `admin_token_env`)
 - `observability`: service name, OTLP endpoint/headers, Prometheus metrics path
 - `telemetry`: `gpu: auto|nvidia|amd|none`, `nvidia_smi_path`, `amd_gpu_sysfs_root`, `meminfo_path`, `cache_ttl` (default 250ms; `0s` disables), `require_telemetry`
 - `scheduler`: sweep interval, eviction poll interval, `eviction_release_timeout` (default 15s), safety margin, RAM buffer, lease TTLs, `min_active_duration`, `cancel_orphan_wakes`, `max_queue_depth`, optional `mode_state_file`

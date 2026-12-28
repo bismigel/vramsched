@@ -38,6 +38,7 @@ Additional `k8s_pod` block fields accepted by strict validation:
 - `command`, `args`, `env`, `labels`, `node_name`, `service_account`, `priority_class_name`, `kubeconfig`, `runtime_class`
 - `volume_mounts`: each entry needs `name` and `mount_path`, and exactly one source of `pvc_name`, `host_path`, or `empty_dir: true`; optional `read_only`
 - `resources.requests` / `resources.limits`: string quantities such as `cpu`, `memory`, and `nvidia.com/gpu`
+- `resource_claims`: optional DRA references; each entry needs a unique `name` and exactly one of `resource_claim_name` (existing ResourceClaim) or `resource_claim_template_name` (ResourceClaimTemplate). The pod spec gains matching `resourceClaims` plus container `resources.claims` (name-only entries); classic requests/limits are preserved. Requires a DRA-enabled cluster and pre-existing claim objects — vramsched never creates them.
 - `adopt_running` (default `true`): adopt an already-running healthy same-name pod across restarts
 - `gpu_env_var` (default `NVIDIA_VISIBLE_DEVICES`) / `gpu_env_value`
 - Templates (`templates:` + `models[].template`) merge `k8s_pod` field-wise; see [`config-reference.md`](config-reference.md#templates).

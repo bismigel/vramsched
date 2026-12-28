@@ -145,7 +145,13 @@ func (p *Proxy) shouldCommitSSE(r *http.Request, stream bool, canonical string) 
 		return false
 	}
 	snap, ok := p.manager.ModelSnapshot(canonical)
-	if !ok || snap.State == driver.StateActive {
+	if !ok {
+		return false
+	}
+	// Commit early unless the model is immediately grantable: Active with no
+	// transition in progress. When Active but a transition is running (e.g.
+	// an eviction), Acquire queues behind it and keepalives must flow.
+	if snap.State == driver.StateActive && snap.Transition == "" {
 		return false
 	}
 	return true
@@ -171,7 +177,10 @@ func (p *Proxy) writeSSEError(w http.ResponseWriter, info acquireErrInfo) {
 	if err != nil {
 		payload = []byte(`{"error":{"message":"internal error","type":"server_error","code":"server_error","param":null}}`)
 	}
-	frame := append([]byte("data: "), payload...)
+	// D30: emit "event: error" before the data payload so SSE clients can
+	// distinguish error frames from normal chunk data.
+	frame := append([]byte("event: error\n"), []byte("data: ")...)
+	frame = append(frame, payload...)
 	frame = append(frame, '\n', '\n')
 	frame = append(frame, sseDoneFrame...)
 	if _, werr := w.Write(frame); werr == nil {

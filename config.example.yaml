@@ -10,6 +10,9 @@ server:
   # SSE comment keepalive interval while a streaming model wakes (default 5s;
   # 0s disables and restores legacy blocking). See docs/config-reference.md.
   sse_keepalive_interval: 5s
+  # Hide inactive mode option models from /v1/models so clients like Open WebUI
+  # only see the stable mode alias and the active option (default false).
+  # hide_inactive_mode_models: false
   # Optional bearer auth; values are environment variable names (never literals).
   auth:
     api_keys_env: ""
@@ -145,6 +148,15 @@ models:
     gpu: "0"
     k8s_pod:
       image: ghcr.io/ggml-org/llama.cpp:server-cuda
+      # Optional Kubernetes DRA resource claims (resource.k8s.io/v1).
+      # Exactly one of resource_claim_name or resource_claim_template_name
+      # per claim. Requires a cluster with DRA enabled and the referenced
+      # ResourceClaim/ResourceClaimTemplate to exist.
+      # resource_claims:
+      #   - name: gpu
+      #     resource_claim_name: my-gpu-claim
+      #   - name: high-mem
+      #     resource_claim_template_name: high-mem-template
 
 # Optional mutually exclusive model modes (a stable alias resolves to the
 # active option; switching evicts the other option's model and wakes the target).

@@ -67,4 +67,10 @@ T11 ─► T19 ─────────────────────�
 ```
 
 File-ownership chains (why waves serialize): `proxy.go` T15→T16→T18→T23 · `main.go` T12→T17→T23 ·
-`app.go` T13→T15→T18→T20→T23 · `modes.go` T16→T23 · `fsm.go` T20 only · `config.go` T11 only.
+`app.go` T13→T15→T18→T20→T23 · `modes.go` T16→T23 · `fsm.go` T20 only · `config.go` T11→T24→T25.
+
+## Phase 1–5 follow-up
+| ID | Title | Delegation | Depends | Status | File |
+|---|---|---|---|---|---|
+| T24 | Filter inactive mode options from /v1/models | worker | none | draft | [T24](tasks/T24-filter-inactive-models.md) |
+| T25 | k8s_pod DRA resourceClaims support | split | T24 | draft | [T25](tasks/T25-k8s-pod-dra.md) |

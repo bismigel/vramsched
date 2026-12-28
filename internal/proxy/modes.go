@@ -650,6 +650,21 @@ func (p *Proxy) modeObject(id string, snap modeSnapshot) map[string]any {
 			state = ms.State
 		}
 	}
+	options := snap.options
+	modelStates := st.ModelStates
+	if p.hideInactiveModeModels {
+		// D28: only expose the active option and its model state.
+		filtered := make(map[string]string, 1)
+		filteredStates := make(map[string]modeModelState, 1)
+		if snap.activeOption != modeOptionOff && snap.activeModel != "" {
+			filtered[snap.activeOption] = snap.activeModel
+			if ms, ok := st.ModelStates[snap.activeModel]; ok {
+				filteredStates[snap.activeModel] = ms
+			}
+		}
+		options = filtered
+		modelStates = filteredStates
+	}
 	obj := map[string]any{
 		"id":            id,
 		"object":        "model",
@@ -662,8 +677,8 @@ func (p *Proxy) modeObject(id string, snap modeSnapshot) map[string]any {
 		"active_option": snap.activeOption,
 		"active_model":  snap.activeModel,
 		"keep_warm":     snap.keepWarm,
-		"options":       snap.options,
-		"model_states":  st.ModelStates,
+		"options":       options,
+		"model_states":  modelStates,
 	}
 	if snap.switching {
 		obj["switching"] = true

@@ -1,7 +1,7 @@
 ---
 id: T21
 title: README split + docs/ deep dives
-status: draft
+status: ready
 depends: T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T23
 delegation: worker
 wave: 7
@@ -55,7 +55,8 @@ and finds every deep dive in docs/. No reference content is lost; everything sti
 - none outside Owns.
 
 ## Acceptance
-- proof: `test $(wc -l < README.md) -le 140 && grep -q "serve --demo" README.md && grep -q "/ui" README.md && ! grep -rn '\bramsched\b' --include='*.md' . | grep -v vramsched`
+- proof: `test $(wc -l < README.md) -le 140 && grep -q "serve --demo" README.md && grep -q "/ui" README.md && ! grep -n '\bramsched\b' README.md docs/cli.md docs/config-reference.md docs/k8s-pod.md docs/langfuse-vela.md docs/modes.md docs/ui.md`
+  (typo grep covers only the owned user-facing files; docs/plan and docs/work legitimately discuss the historical "ramsched" typo)
 - proof: `python3 - <<'EOF'
 import re,os
 bad=[]

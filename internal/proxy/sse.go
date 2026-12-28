@@ -151,7 +151,7 @@ func (p *Proxy) shouldCommitSSE(r *http.Request, stream bool, canonical string) 
 	return true
 }
 
-// writeSSEError emits a post-commit error frame followed by the terminal
+// writeSSEError emits a post-commit `event: error` frame followed by the terminal
 // [DONE] frame. Existing HTTP status/headers can no longer be changed.
 func (p *Proxy) writeSSEError(w http.ResponseWriter, info acquireErrInfo) {
 	code := info.Code
@@ -171,7 +171,7 @@ func (p *Proxy) writeSSEError(w http.ResponseWriter, info acquireErrInfo) {
 	if err != nil {
 		payload = []byte(`{"error":{"message":"internal error","type":"server_error","code":"server_error","param":null}}`)
 	}
-	frame := append([]byte("data: "), payload...)
+	frame := append([]byte("event: error\ndata: "), payload...)
 	frame = append(frame, '\n', '\n')
 	frame = append(frame, sseDoneFrame...)
 	if _, werr := w.Write(frame); werr == nil {

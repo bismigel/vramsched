@@ -30,8 +30,17 @@ type sseErrorPayload struct {
 func parseSSEErrorPayloads(t *testing.T, body string) []sseErrorPayload {
 	t.Helper()
 	var out []sseErrorPayload
+	errorEvent := false
 	for _, line := range strings.Split(body, "\n") {
-		if !strings.HasPrefix(line, "data: ") {
+		if line == "event: error" {
+			errorEvent = true
+			continue
+		}
+		if line == "" {
+			errorEvent = false
+			continue
+		}
+		if !errorEvent || !strings.HasPrefix(line, "data: ") {
 			continue
 		}
 		payload := strings.TrimPrefix(line, "data: ")

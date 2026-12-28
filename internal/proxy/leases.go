@@ -63,6 +63,14 @@ func (p *Proxy) handleLeaseCreate(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(r.Context().Err(), context.Canceled):
 			writeJSONError(w, http.StatusServiceUnavailable, "lease request cancelled", "cancelled")
 		default:
+			holder := strings.TrimSpace(req.Holder)
+			if holder == "" {
+				holder = "anonymous"
+			}
+			if details, msg, ok := capacityErrorDetails(err, "lease_request", holder); ok {
+				writeAPIErrorDetails(w, http.StatusServiceUnavailable, msg, "service_unavailable", "insufficient_capacity", "", details)
+				return
+			}
 			writeJSONError(w, http.StatusServiceUnavailable, "lease admission failed: "+err.Error(), "service_unavailable")
 		}
 		return

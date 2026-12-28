@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -48,6 +49,7 @@ type Options struct {
 	Auth                  AuthOptions
 	MetricsPath           string
 	SSEKeepaliveInterval  time.Duration
+	MaxQueueDepth         int
 }
 
 // Proxy serves the OpenAI-compatible gateway, status, telemetry, metrics, and
@@ -74,6 +76,7 @@ type Proxy struct {
 	auth                 AuthOptions
 	metricsPath          string
 	sseKeepaliveInterval time.Duration
+	maxQueueDepth        int
 	transport            http.RoundTripper
 	client               *http.Client
 
@@ -123,6 +126,7 @@ func New(opts Options) *Proxy {
 	p := &Proxy{
 		metricsPath:          metricsPath,
 		sseKeepaliveInterval: opts.SSEKeepaliveInterval,
+		maxQueueDepth:        opts.MaxQueueDepth,
 		manager:              opts.Manager,
 		leases:               opts.Leases,
 		registry:             opts.Registry,
@@ -625,11 +629,98 @@ func (p *Proxy) writeProxyError(w http.ResponseWriter, err error) {
 
 func (p *Proxy) writeAcquireError(w http.ResponseWriter, r *http.Request, model string, err error) {
 	p.logger.Warn("model acquire failed", "model", model, "error", err)
-	info := acquireErrorInfo(r.Context(), err)
+	info := acquireErrorInfo(r.Context(), err, model, p.maxQueueDepth)
 	if errors.Is(err, manager.ErrModelNotFound) {
 		info.Message = "model \"" + model + "\" not found"
 	}
 	writeAPIErrorDetails(w, info.Status, info.Message, info.Type, info.Code, info.RetryAfter, info.Details)
+}
+
+// capacityErrorDetails maps a scheduler.CapacityError into additive OpenAI
+// error details and a blocker-naming message. modelField is "model" for
+// inference or "lease_request" for lease creation.
+func capacityErrorDetails(err error, modelField, modelValue string) (map[string]any, string, bool) {
+	var ce *scheduler.CapacityError
+	if !errors.As(err, &ce) || ce == nil {
+		return nil, "", false
+	}
+	details := map[string]any{}
+	if modelField != "" && modelValue != "" {
+		details[modelField] = modelValue
+	}
+	gpu := strings.Join(ce.GPUs, ",")
+	if gpu != "" {
+		details["gpu"] = gpu
+	}
+	details["required_mb"] = ce.RequiredMB
+	details["free_mb"] = ce.FreeMB
+	if len(ce.Blockers) > 0 {
+		blockers := make([]map[string]any, 0, len(ce.Blockers))
+		for _, b := range ce.Blockers {
+			bm := map[string]any{}
+			if b.Kind != "" {
+				bm["kind"] = b.Kind
+			}
+			if b.ID != "" {
+				bm["id"] = b.ID
+			}
+			if b.Owner != "" {
+				bm["owner"] = b.Owner
+			}
+			if b.VRAMMB != 0 {
+				bm["vram_mb"] = b.VRAMMB
+			}
+			if b.State != "" {
+				bm["state"] = b.State
+			}
+			blockers = append(blockers, bm)
+		}
+		details["blockers"] = blockers
+	}
+	return details, capacityErrorMessage(ce, gpu), true
+}
+
+func capacityErrorMessage(ce *scheduler.CapacityError, gpu string) string {
+	var msg string
+	if ce.Kind == "ram" {
+		msg = fmt.Sprintf("host RAM: need %d MB, %d MB free", ce.RequiredMB, ce.FreeMB)
+	} else {
+		if gpu == "" {
+			gpu = "__all__"
+		}
+		msg = fmt.Sprintf("GPU %s: need %d MB, %d MB free", gpu, ce.RequiredMB, ce.FreeMB)
+	}
+	if len(ce.Blockers) > 0 {
+		msg += "; blocked by " + formatCapacityBlocker(ce.Blockers[0])
+	}
+	return msg
+}
+
+func formatCapacityBlocker(b scheduler.Blocker) string {
+	kind := b.Kind
+	if kind == "" {
+		kind = "blocker"
+	}
+	label := kind
+	if kind == "external" && (b.ID == "" || b.ID == "external") {
+		label = "external usage"
+	} else if b.ID != "" {
+		label = kind + " " + b.ID
+	}
+	var attrs []string
+	if b.Owner != "" {
+		attrs = append(attrs, "holder "+b.Owner)
+	}
+	if b.State != "" && kind != "lease" {
+		attrs = append(attrs, "state "+b.State)
+	}
+	if b.VRAMMB > 0 {
+		attrs = append(attrs, fmt.Sprintf("%d MB", b.VRAMMB))
+	}
+	if len(attrs) > 0 {
+		return label + " (" + strings.Join(attrs, ", ") + ")"
+	}
+	return label
 }
 
 type trackingResponseWriter struct {

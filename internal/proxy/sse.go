@@ -35,7 +35,7 @@ type acquireErrInfo struct {
 // acquireErrorInfo maps a manager.Acquire error to the OpenAI error fields.
 // The ctx parameter is the request context; its cancellation/timeout checks
 // come after the concrete model errors to preserve the existing mapping order.
-func acquireErrorInfo(ctx context.Context, err error) acquireErrInfo {
+func acquireErrorInfo(ctx context.Context, err error, model string, maxQueueDepth int) acquireErrInfo {
 	switch {
 	case errors.Is(err, manager.ErrModelNotFound):
 		return acquireErrInfo{
@@ -45,19 +45,29 @@ func acquireErrorInfo(ctx context.Context, err error) acquireErrInfo {
 			Code:    "model_not_found",
 		}
 	case errors.Is(err, manager.ErrQueueFull):
+		details := map[string]any{"max_queue_depth": maxQueueDepth}
+		if model != "" {
+			details["model"] = model
+		}
 		return acquireErrInfo{
 			Status:     http.StatusTooManyRequests,
 			Message:    "model queue is full: " + err.Error(),
 			Type:       "rate_limit_error",
 			Code:       "rate_limit_exceeded",
 			RetryAfter: "5",
+			Details:    details,
 		}
 	case errors.Is(err, scheduler.ErrInsufficientVRAM), errors.Is(err, scheduler.ErrInsufficientRAM):
+		details, msg, ok := capacityErrorDetails(err, "model", model)
+		if !ok {
+			msg = "model unavailable: " + err.Error()
+		}
 		return acquireErrInfo{
 			Status:  http.StatusServiceUnavailable,
-			Message: "model unavailable: " + err.Error(),
+			Message: msg,
 			Type:    "service_unavailable",
 			Code:    "insufficient_capacity",
+			Details: details,
 		}
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return acquireErrInfo{
@@ -90,8 +100,8 @@ func acquireErrorInfo(ctx context.Context, err error) acquireErrInfo {
 	}
 }
 
-func sseAcquireErrorInfo(ctx context.Context, err error) acquireErrInfo {
-	info := acquireErrorInfo(ctx, err)
+func sseAcquireErrorInfo(ctx context.Context, err error, model string, maxQueueDepth int) acquireErrInfo {
+	info := acquireErrorInfo(ctx, err, model, maxQueueDepth)
 	if errors.Is(err, manager.ErrQueueFull) {
 		if info.Details == nil {
 			info.Details = map[string]any{}
@@ -232,7 +242,7 @@ func (p *Proxy) handleCommittedSSE(w http.ResponseWriter, r *http.Request, reque
 
 	if res.err != nil {
 		p.logger.Warn("model acquire failed", "model", canonical, "error", res.err)
-		info := sseAcquireErrorInfo(r.Context(), res.err)
+		info := sseAcquireErrorInfo(r.Context(), res.err, canonical, p.maxQueueDepth)
 		if errors.Is(res.err, manager.ErrModelNotFound) {
 			info.Message = "model \"" + canonical + "\" not found"
 		}

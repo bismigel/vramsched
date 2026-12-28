@@ -28,54 +28,56 @@ import (
 
 // Options configures the HTTP proxy and management endpoints.
 type Options struct {
-	Manager               *manager.Manager
-	Leases                *lease.Manager
-	Registry              *cluster.Registry
-	Telemetry             telemetry.Collector
-	Metrics               *obs.Metrics
-	Logger                *slog.Logger
-	ModelSelector         map[string]map[string]string
-	ModelVRAM             map[string]int64
-	ModelAliases          map[string]string // alias -> canonical model id
-	ModelUpstream         map[string]string // canonical model id -> upstream "model" field
-	ModelGPU              map[string]string // canonical model id -> configured GPU spec
-	ModelPinned           map[string]bool
-	ModelAPIKey           map[string]string // canonical model id -> backend bearer token
-	ModelDefaultParams    map[string]map[string]any
-	Modes                 []ModeDef
-	ModeStateFile         string
-	SafetyMarginMB        int64
-	MaxJSONBodyBytes      int64
-	MaxMultipartBodyBytes int64
-	CentralOnly           bool
-	Auth                  AuthOptions
-	MetricsPath           string
-	SSEKeepaliveInterval  time.Duration
-	MaxQueueDepth         int
-	Demo                  bool
+	Manager                *manager.Manager
+	Leases                 *lease.Manager
+	Registry               *cluster.Registry
+	Telemetry              telemetry.Collector
+	Metrics                *obs.Metrics
+	Logger                 *slog.Logger
+	ModelSelector          map[string]map[string]string
+	ModelVRAM              map[string]int64
+	ModelAliases           map[string]string // alias -> canonical model id
+	ModelUpstream          map[string]string // canonical model id -> upstream "model" field
+	ModelGPU               map[string]string // canonical model id -> configured GPU spec
+	ModelPinned            map[string]bool
+	ModelAPIKey            map[string]string // canonical model id -> backend bearer token
+	ModelDefaultParams     map[string]map[string]any
+	Modes                  []ModeDef
+	ModeStateFile          string
+	SafetyMarginMB         int64
+	MaxJSONBodyBytes       int64
+	MaxMultipartBodyBytes  int64
+	CentralOnly            bool
+	Auth                   AuthOptions
+	MetricsPath            string
+	SSEKeepaliveInterval   time.Duration
+	MaxQueueDepth          int
+	Demo                   bool
+	HideInactiveModeModels bool
 }
 
 // Proxy serves the OpenAI-compatible gateway, status, telemetry, metrics, and
 // GPU lease APIs.
 type Proxy struct {
-	manager              *manager.Manager
-	leases               *lease.Manager
-	registry             *cluster.Registry
-	telemetry            telemetry.Collector
-	metrics              *obs.Metrics
-	logger               *slog.Logger
-	cfgMaps              atomic.Pointer[configMaps]
-	safetyMarginMB       int64
-	maxJSONBody          int64
-	maxMultipartBody     int64
-	centralOnly          bool
-	auth                 AuthOptions
-	metricsPath          string
-	sseKeepaliveInterval time.Duration
-	maxQueueDepth        int
-	demo                 bool
-	transport            http.RoundTripper
-	client               *http.Client
+	manager                *manager.Manager
+	leases                 *lease.Manager
+	registry               *cluster.Registry
+	telemetry              telemetry.Collector
+	metrics                *obs.Metrics
+	logger                 *slog.Logger
+	cfgMaps                atomic.Pointer[configMaps]
+	safetyMarginMB         int64
+	maxJSONBody            int64
+	maxMultipartBody       int64
+	centralOnly            bool
+	auth                   AuthOptions
+	metricsPath            string
+	sseKeepaliveInterval   time.Duration
+	maxQueueDepth          int
+	demo                   bool
+	hideInactiveModeModels bool
+	transport              http.RoundTripper
+	client                 *http.Client
 
 	remoteMu       sync.Mutex
 	remoteInFlight map[string]int
@@ -124,29 +126,30 @@ func New(opts Options) *Proxy {
 	transport.ResponseHeaderTimeout = 0 // long TTFT / SSE streams must not time out
 
 	p := &Proxy{
-		metricsPath:          metricsPath,
-		sseKeepaliveInterval: opts.SSEKeepaliveInterval,
-		maxQueueDepth:        opts.MaxQueueDepth,
-		manager:              opts.Manager,
-		leases:               opts.Leases,
-		registry:             opts.Registry,
-		telemetry:            opts.Telemetry,
-		metrics:              opts.Metrics,
-		logger:               logger,
-		safetyMarginMB:       opts.SafetyMarginMB,
-		maxJSONBody:          maxJSON,
-		maxMultipartBody:     maxMultipart,
-		centralOnly:          opts.CentralOnly,
-		auth:                 opts.Auth,
-		transport:            transport,
-		client:               &http.Client{Transport: transport, Timeout: 5 * time.Minute},
-		remoteInFlight:       make(map[string]int),
-		remoteLeases:         make(map[string]remoteLeaseRef),
-		modes:                make(map[string]*modeEntry),
-		modeIdentifiers:      make(map[string]string),
-		modelToMode:          make(map[string]string),
-		modeStateFile:        opts.ModeStateFile,
-		demo:                 opts.Demo,
+		metricsPath:            metricsPath,
+		sseKeepaliveInterval:   opts.SSEKeepaliveInterval,
+		maxQueueDepth:          opts.MaxQueueDepth,
+		manager:                opts.Manager,
+		leases:                 opts.Leases,
+		registry:               opts.Registry,
+		telemetry:              opts.Telemetry,
+		metrics:                opts.Metrics,
+		logger:                 logger,
+		safetyMarginMB:         opts.SafetyMarginMB,
+		maxJSONBody:            maxJSON,
+		maxMultipartBody:       maxMultipart,
+		centralOnly:            opts.CentralOnly,
+		auth:                   opts.Auth,
+		transport:              transport,
+		client:                 &http.Client{Transport: transport, Timeout: 5 * time.Minute},
+		remoteInFlight:         make(map[string]int),
+		remoteLeases:           make(map[string]remoteLeaseRef),
+		modes:                  make(map[string]*modeEntry),
+		modeIdentifiers:        make(map[string]string),
+		modelToMode:            make(map[string]string),
+		modeStateFile:          opts.ModeStateFile,
+		demo:                   opts.Demo,
+		hideInactiveModeModels: opts.HideInactiveModeModels,
 	}
 	p.cfgMaps.Store(configMapsFromOptions(opts))
 	p.initModes(opts.Modes)
@@ -318,14 +321,45 @@ func (p *Proxy) modelObject(id string, state string, pinned bool, gpu string, al
 	return obj
 }
 
+// inactiveModeOptionModels returns the set of model IDs that are options of
+// a mode but not the currently active option. When hideInactiveModeModels is
+// enabled, these are filtered from /v1/models so clients only see the stable
+// mode alias and the active option model.
+func (p *Proxy) inactiveModeOptionModels() map[string]bool {
+	p.modeMu.RLock()
+	defer p.modeMu.RUnlock()
+	out := make(map[string]bool, len(p.modelToMode))
+	for modelID, modeName := range p.modelToMode {
+		me := p.modes[modeName]
+		if me == nil {
+			continue
+		}
+		activeModel := ""
+		if me.activeOption != modeOptionOff {
+			activeModel = me.options[me.activeOption]
+		}
+		if modelID != activeModel {
+			out[modelID] = true
+		}
+	}
+	return out
+}
+
 func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 	cm := p.loadConfigMaps()
+	hidden := map[string]bool(nil)
+	if p.hideInactiveModeModels {
+		hidden = p.inactiveModeOptionModels()
+	}
 	snaps := p.manager.Snapshots()
 	data := make([]map[string]any, 0, len(snaps))
 	seen := make(map[string]bool, len(snaps))
 	states := make(map[string]string, len(snaps))
 	pins := make(map[string]bool, len(snaps))
 	for _, s := range snaps {
+		if hidden[s.ID] {
+			continue
+		}
 		seen[s.ID] = true
 		states[s.ID] = string(s.State)
 		pins[s.ID] = s.Pinned
@@ -340,7 +374,7 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 		sort.Strings(aliases)
 		for _, alias := range aliases {
 			canonical := cm.modelAliases[alias]
-			if seen[alias] {
+			if seen[alias] || hidden[canonical] {
 				continue
 			}
 			seen[alias] = true
@@ -370,7 +404,7 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 	if p.registry != nil {
 		for _, node := range p.registry.List() {
 			for modelID, state := range node.Models {
-				if seen[modelID] {
+				if seen[modelID] || hidden[modelID] {
 					continue
 				}
 				seen[modelID] = true

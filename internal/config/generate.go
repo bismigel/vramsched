@@ -92,6 +92,8 @@ server:
   max_multipart_body_mb: 256
   # SSE comment keepalive interval while a streaming model wakes (0s disables).
   sse_keepalive_interval: 5s
+  # Hide inactive mode option models from /v1/models (default false).
+  # hide_inactive_mode_models: false
   # Optional bearer auth; values are environment variable names (never literals).
   auth:
     api_keys_env: ""

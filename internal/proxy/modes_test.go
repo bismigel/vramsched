@@ -573,6 +573,176 @@ func TestErrorDetailsModeInactiveAndOff(t *testing.T) {
 	}
 }
 
+func TestHideInactiveModeModelsFiltersModelsList(t *testing.T) {
+	qwen := newMockDriver(t, "qwen-model", driver.MockOptions{})
+	glimmer := newMockDriver(t, "glimmer-model", driver.MockOptions{})
+	standalone := newMockDriver(t, "standalone-model", driver.MockOptions{})
+
+	// Without the flag: all models and the mode alias are listed.
+	_, _, srvDefault := newProxyHarness(t, Options{
+		Modes: []ModeDef{{
+			Name: "a4500", Alias: "local-a4500", Default: "qwen",
+			Options: map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+		}},
+	},
+		manager.ModelOptions{Driver: qwen, IdleTTL: time.Minute, StartupTimeout: time.Second},
+		manager.ModelOptions{Driver: glimmer, IdleTTL: time.Minute, StartupTimeout: time.Second},
+		manager.ModelOptions{Driver: standalone, IdleTTL: time.Minute, StartupTimeout: time.Second},
+	)
+	resp, err := http.Get(srvDefault.URL + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listDefault struct {
+		Data []map[string]any `json:"data"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listDefault)
+	resp.Body.Close()
+	idsDefault := make(map[string]bool)
+	for _, obj := range listDefault.Data {
+		idsDefault[obj["id"].(string)] = true
+	}
+	for _, want := range []string{"qwen-model", "glimmer-model", "standalone-model", "local-a4500"} {
+		if !idsDefault[want] {
+			t.Fatalf("default /v1/models missing %q: %v", want, idsDefault)
+		}
+	}
+
+	// With the flag: inactive option model (glimmer-model) is hidden.
+	// The active option (qwen-model), the standalone model, and the mode
+	// alias (local-a4500) remain visible.
+	_, _, srvHidden := newProxyHarness(t, Options{
+		HideInactiveModeModels: true,
+		Modes: []ModeDef{{
+			Name: "a4500", Alias: "local-a4500", Default: "qwen",
+			Options: map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+		}},
+	},
+		manager.ModelOptions{Driver: qwen, IdleTTL: time.Minute, StartupTimeout: time.Second},
+		manager.ModelOptions{Driver: glimmer, IdleTTL: time.Minute, StartupTimeout: time.Second},
+		manager.ModelOptions{Driver: standalone, IdleTTL: time.Minute, StartupTimeout: time.Second},
+	)
+	resp, err = http.Get(srvHidden.URL + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listHidden struct {
+		Data []map[string]any `json:"data"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listHidden)
+	resp.Body.Close()
+	idsHidden := make(map[string]bool)
+	for _, obj := range listHidden.Data {
+		idsHidden[obj["id"].(string)] = true
+	}
+	if idsHidden["glimmer-model"] {
+		t.Fatalf("hidden /v1/models still lists inactive option glimmer-model: %v", idsHidden)
+	}
+	for _, want := range []string{"qwen-model", "standalone-model", "local-a4500"} {
+		if !idsHidden[want] {
+			t.Fatalf("hidden /v1/models missing %q: %v", want, idsHidden)
+		}
+	}
+}
+
+func TestHideInactiveModeModelsModeObjectFiltering(t *testing.T) {
+	qwen := newMockDriver(t, "qwen-model", driver.MockOptions{})
+	glimmer := newMockDriver(t, "glimmer-model", driver.MockOptions{})
+	_, _, srv := newProxyHarness(t, Options{
+		HideInactiveModeModels: true,
+		ModelAliases:           map[string]string{"qwen-alias": "qwen-model", "glimmer-alias": "glimmer-model"},
+		Modes: []ModeDef{{
+			Name: "a4500", Alias: "local-a4500", Default: "qwen",
+			Options: map[string]string{"qwen": "qwen-model", "glimmer": "glimmer-model"},
+		}},
+	},
+		manager.ModelOptions{Driver: qwen, IdleTTL: time.Minute, StartupTimeout: time.Second},
+		manager.ModelOptions{Driver: glimmer, IdleTTL: time.Minute, StartupTimeout: time.Second},
+	)
+
+	listIDs := func() map[string]bool {
+		resp, err := http.Get(srv.URL + "/v1/models")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var list struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+			t.Fatal(err)
+		}
+		ids := make(map[string]bool)
+		for _, obj := range list.Data {
+			ids[obj["id"].(string)] = true
+		}
+		return ids
+	}
+	getModeObj := func() map[string]any {
+		resp, err := http.Get(srv.URL + "/v1/models/local-a4500")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var obj map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
+			t.Fatal(err)
+		}
+		return obj
+	}
+
+	// Aliases of hidden models are hidden; aliases of visible models stay (T24).
+	ids := listIDs()
+	if ids["glimmer-alias"] || ids["glimmer-model"] {
+		t.Fatalf("inactive option and its alias must be hidden: %v", ids)
+	}
+	for _, want := range []string{"qwen-model", "qwen-alias", "local-a4500"} {
+		if !ids[want] {
+			t.Fatalf("missing %q: %v", want, ids)
+		}
+	}
+
+	// Public mode object exposes only the active option and its model state (T24).
+	obj := getModeObj()
+	opts, ok := obj["options"].(map[string]any)
+	if !ok || len(opts) != 1 || opts["qwen"] != "qwen-model" {
+		t.Fatalf("options = %+v, want only the active option", obj["options"])
+	}
+	states, ok := obj["model_states"].(map[string]any)
+	if !ok || len(states) != 1 {
+		t.Fatalf("model_states = %+v, want only the active model", obj["model_states"])
+	}
+	if _, hasGlimmer := states["glimmer-model"]; hasGlimmer {
+		t.Fatalf("model_states contains inactive model: %+v", states)
+	}
+
+	// Off mode: empty options/model_states and all option models hidden (T24).
+	resp, err := http.Post(srv.URL+"/api/v1/modes/a4500", "application/json", strings.NewReader(`{"option":"off"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mode off status = %d, want 200", resp.StatusCode)
+	}
+	obj = getModeObj()
+	opts, ok = obj["options"].(map[string]any)
+	if !ok || len(opts) != 0 {
+		t.Fatalf("off mode options = %+v, want empty", obj["options"])
+	}
+	states, ok = obj["model_states"].(map[string]any)
+	if !ok || len(states) != 0 {
+		t.Fatalf("off mode model_states = %+v, want empty", obj["model_states"])
+	}
+	ids = listIDs()
+	if ids["qwen-model"] || ids["glimmer-model"] || ids["qwen-alias"] || ids["glimmer-alias"] {
+		t.Fatalf("off mode must hide all option models and aliases: %v", ids)
+	}
+	if !ids["local-a4500"] {
+		t.Fatalf("stable mode alias must remain listed: %v", ids)
+	}
+}
+
 func TestReloadModeReconcileAndStateFile(t *testing.T) {
 	stateFile := filepath.Join(t.TempDir(), "modes.json")
 	if err := os.WriteFile(stateFile, []byte(`{"a4500":"glimmer","oldmode":"off"}`), 0o600); err != nil {

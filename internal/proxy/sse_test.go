@@ -422,6 +422,77 @@ func TestSSEDisconnectMidWakeCancelsAndReleases(t *testing.T) {
 	}
 }
 
+func TestSSEKeepaliveDuringActiveSleepTransition(t *testing.T) {
+	// Model is Active but a sleep transition (evict to L1) is in progress.
+	// Acquire queues behind the transition, so SSE keepalives must flow.
+	// Before the shouldCommitSSE fix, State==Active short-circuited to the
+	// legacy blocking path and no keepalives were sent.
+	mock := newMockDriver(t, "sse-active-sleep", driver.MockOptions{
+		WakeDelay:        10 * time.Millisecond,
+		SleepDelay:       300 * time.Millisecond,
+		StreamTokenDelay: 5 * time.Millisecond,
+	})
+	mgr, _, srv := newProxyHarness(t, Options{SSEKeepaliveInterval: 40 * time.Millisecond},
+		manager.ModelOptions{Driver: mock, IdleTTL: time.Minute, StartupTimeout: 5 * time.Second})
+
+	// Wake the model to Active first.
+	if err := mgr.Wake(context.Background(), "sse-active-sleep", manager.PriorityInteractive); err != nil {
+		t.Fatalf("wake: %v", err)
+	}
+	snap, _ := mgr.ModelSnapshot("sse-active-sleep")
+	if snap.State != driver.StateActive {
+		t.Fatalf("state after wake = %s, want Active", snap.State)
+	}
+
+	// Start a slow evict to SleepingL1. State stays Active during the
+	// transition; only the transition flag marks it as busy.
+	evictDone := make(chan error, 1)
+	go func() {
+		evictDone <- mgr.Evict(context.Background(), "sse-active-sleep", driver.StateSleepingL1)
+	}()
+
+	// Wait until the snapshot shows Active + transition in progress.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		snap, _ = mgr.ModelSnapshot("sse-active-sleep")
+		if snap.State == driver.StateActive && snap.Transition != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("never saw Active+transition: state=%s transition=%q", snap.State, snap.Transition)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Send a streaming request while the sleep transition is running.
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"sse-active-sleep","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	body := string(bodyBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body=%s", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "text/event-stream; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want text/event-stream (SSE should be committed during Active+transition)", got)
+	}
+	if !strings.Contains(body, ": waking model...\n\n") {
+		t.Fatalf("missing keepalive comment during Active+transition: %q", body)
+	}
+	if !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Fatalf("missing trailing [DONE]: %q", body)
+	}
+	if err := <-evictDone; err != nil {
+		t.Fatalf("evict: %v", err)
+	}
+}
+
 func TestSSELenientStreamParse(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"m","stream":"true"}`))

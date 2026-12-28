@@ -31,6 +31,15 @@ type K8sVolumeMount struct {
 	ReadOnly  bool
 }
 
+// K8sResourceClaim references a Kubernetes DRA ResourceClaim or
+// ResourceClaimTemplate to attach to the pod. Exactly one of
+// ResourceClaimName or ResourceClaimTemplateName must be set.
+type K8sResourceClaim struct {
+	Name                      string
+	ResourceClaimName         string
+	ResourceClaimTemplateName string
+}
+
 // K8sPodOptions configures the native Kubernetes Pod engine driver.
 type K8sPodOptions struct {
 	ID                string
@@ -51,6 +60,7 @@ type K8sPodOptions struct {
 	VolumeMounts      []K8sVolumeMount
 	Requests          map[string]string
 	Limits            map[string]string
+	ResourceClaims    []K8sResourceClaim
 	AdoptRunning      bool
 	GPUEnvVar         string
 	GPUEnvValue       string
@@ -88,6 +98,7 @@ type K8sPodDriver struct {
 	volumeMounts      []K8sVolumeMount
 	requests          map[string]string
 	limits            map[string]string
+	resourceClaims    []K8sResourceClaim
 	adoptRunning      bool
 	gpuEnvVar         string
 	gpuEnvValue       string
@@ -223,6 +234,7 @@ func NewK8sPodDriver(opts K8sPodOptions) (*K8sPodDriver, error) {
 		volumeMounts:      append([]K8sVolumeMount(nil), opts.VolumeMounts...),
 		requests:          cloneStringMap(opts.Requests),
 		limits:            cloneStringMap(opts.Limits),
+		resourceClaims:    append([]K8sResourceClaim(nil), opts.ResourceClaims...),
 		adoptRunning:      opts.AdoptRunning,
 		gpuEnvVar:         opts.GPUEnvVar,
 		gpuEnvValue:       opts.GPUEnvValue,
@@ -553,6 +565,27 @@ func (d *K8sPodDriver) buildPodManifest() map[string]any {
 	}
 	if len(volumes) > 0 {
 		spec["volumes"] = volumes
+	}
+	if len(d.resourceClaims) > 0 {
+		claims := make([]map[string]any, 0, len(d.resourceClaims))
+		containerClaims := make([]map[string]any, 0, len(d.resourceClaims))
+		for _, rc := range d.resourceClaims {
+			claim := map[string]any{"name": rc.Name}
+			if rc.ResourceClaimName != "" {
+				claim["resourceClaimName"] = rc.ResourceClaimName
+			} else {
+				claim["resourceClaimTemplateName"] = rc.ResourceClaimTemplateName
+			}
+			claims = append(claims, claim)
+			containerClaims = append(containerClaims, map[string]any{"name": rc.Name})
+		}
+		spec["resourceClaims"] = claims
+		// Container resources.claims reference the pod-level claims by name (D29/T25).
+		if res, ok := container["resources"].(map[string]any); ok {
+			res["claims"] = containerClaims
+		} else {
+			container["resources"] = map[string]any{"claims": containerClaims}
+		}
 	}
 	return map[string]any{
 		"apiVersion": "v1",

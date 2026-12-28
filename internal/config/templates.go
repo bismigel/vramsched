@@ -134,6 +134,7 @@ func pickK8sPod(model, tpl *K8sPodConfig) *K8sPodConfig {
 		PriorityClassName: pickString(model.PriorityClassName, tpl.PriorityClassName),
 		VolumeMounts:      pickVolumeMounts(model.VolumeMounts, tpl.VolumeMounts),
 		Resources:         pickResources(model.Resources, tpl.Resources),
+		ResourceClaims:    pickResourceClaims(model.ResourceClaims, tpl.ResourceClaims),
 		AdoptRunning:      pickBoolPtr(model.AdoptRunning, tpl.AdoptRunning),
 		GPUEnvVar:         pickString(model.GPUEnvVar, tpl.GPUEnvVar),
 		GPUEnvValue:       pickString(model.GPUEnvValue, tpl.GPUEnvValue),
@@ -274,6 +275,22 @@ func pickResources(model, tpl *K8sPodResources) *K8sPodResources {
 	return copyResources(tpl)
 }
 
+func copyResourceClaims(s []K8sPodResourceClaim) []K8sPodResourceClaim {
+	if s == nil {
+		return nil
+	}
+	out := make([]K8sPodResourceClaim, len(s))
+	copy(out, s)
+	return out
+}
+
+func pickResourceClaims(model, tpl []K8sPodResourceClaim) []K8sPodResourceClaim {
+	if len(model) > 0 {
+		return copyResourceClaims(model)
+	}
+	return copyResourceClaims(tpl)
+}
+
 func copyK8sPod(k *K8sPodConfig) *K8sPodConfig {
 	if k == nil {
 		return nil
@@ -295,6 +312,7 @@ func copyK8sPod(k *K8sPodConfig) *K8sPodConfig {
 		PriorityClassName: k.PriorityClassName,
 		VolumeMounts:      copyVolumeMounts(k.VolumeMounts),
 		Resources:         copyResources(k.Resources),
+		ResourceClaims:    copyResourceClaims(k.ResourceClaims),
 		AdoptRunning:      copyBoolPtr(k.AdoptRunning),
 		GPUEnvVar:         k.GPUEnvVar,
 		GPUEnvValue:       k.GPUEnvValue,

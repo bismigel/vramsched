@@ -609,3 +609,188 @@ models:
 		t.Errorf("sse_keepalive_interval = %v, want default 5s", cfg.Server.SSEKeepaliveInterval)
 	}
 }
+
+func TestParseK8sPodResourceClaims(t *testing.T) {
+	const srv = "server:\n  listen_addr: ':8080'\n"
+
+	// Valid: resource_claim_name reference
+	yaml := srv + `models:
+  - name: m
+    engine: k8s_pod
+    k8s_pod:
+      image: vllm:latest
+      resource_claims:
+        - name: gpu
+          resource_claim_name: my-gpu-claim
+`
+	cfg, err := Parse([]byte(yaml))
+	if err != nil {
+		t.Fatalf("valid resource_claim_name: %v", err)
+	}
+	rcs := cfg.Models[0].K8sPod.ResourceClaims
+	if len(rcs) != 1 || rcs[0].Name != "gpu" || rcs[0].ResourceClaimName != "my-gpu-claim" || rcs[0].ResourceClaimTemplateName != "" {
+		t.Fatalf("resource_claims = %+v", rcs)
+	}
+
+	// Valid: resource_claim_template_name reference
+	yaml = srv + `models:
+  - name: m
+    engine: k8s_pod
+    k8s_pod:
+      image: vllm:latest
+      resource_claims:
+        - name: gpu
+          resource_claim_template_name: gpu-template
+`
+	cfg, err = Parse([]byte(yaml))
+	if err != nil {
+		t.Fatalf("valid resource_claim_template_name: %v", err)
+	}
+	rcs = cfg.Models[0].K8sPod.ResourceClaims
+	if len(rcs) != 1 || rcs[0].Name != "gpu" || rcs[0].ResourceClaimTemplateName != "gpu-template" || rcs[0].ResourceClaimName != "" {
+		t.Fatalf("resource_claims = %+v", rcs)
+	}
+
+	// Invalid: both set
+	yaml = srv + `models:
+  - name: m
+    engine: k8s_pod
+    k8s_pod:
+      image: vllm:latest
+      resource_claims:
+        - name: gpu
+          resource_claim_name: my-claim
+          resource_claim_template_name: my-template
+`
+	_, err = Parse([]byte(yaml))
+	if err == nil || !strings.Contains(err.Error(), "exactly one of resource_claim_name or resource_claim_template_name") {
+		t.Fatalf("both set: err=%v", err)
+	}
+
+	// Invalid: neither set
+	yaml = srv + `models:
+  - name: m
+    engine: k8s_pod
+    k8s_pod:
+      image: vllm:latest
+      resource_claims:
+        - name: gpu
+`
+	_, err = Parse([]byte(yaml))
+	if err == nil || !strings.Contains(err.Error(), "exactly one of resource_claim_name or resource_claim_template_name") {
+		t.Fatalf("neither set: err=%v", err)
+	}
+
+	// Invalid: empty name
+	yaml = srv + `models:
+  - name: m
+    engine: k8s_pod
+    k8s_pod:
+      image: vllm:latest
+      resource_claims:
+        - name: ""
+          resource_claim_name: my-claim
+`
+	_, err = Parse([]byte(yaml))
+	if err == nil || !strings.Contains(err.Error(), "name is required") {
+		t.Fatalf("empty name: err=%v", err)
+	}
+
+	// Invalid: duplicate name
+	yaml = srv + `models:
+  - name: m
+    engine: k8s_pod
+    k8s_pod:
+      image: vllm:latest
+      resource_claims:
+        - name: gpu
+          resource_claim_name: claim-a
+        - name: gpu
+          resource_claim_name: claim-b
+`
+	_, err = Parse([]byte(yaml))
+	if err == nil || !strings.Contains(err.Error(), "duplicate name") {
+		t.Fatalf("duplicate name: err=%v", err)
+	}
+}
+
+func TestParseHideInactiveModeModels(t *testing.T) {
+	// Default: false
+	cfg, err := Parse([]byte("server:\n  listen_addr: ':8080'\nmodels:\n  - name: m\n    engine: mock\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.HideInactiveModeModels {
+		t.Fatal("hide_inactive_mode_models default = true, want false")
+	}
+
+	// Explicit true
+	cfg, err = Parse([]byte("server:\n  listen_addr: ':8080'\n  hide_inactive_mode_models: true\nmodels:\n  - name: m\n    engine: mock\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Server.HideInactiveModeModels {
+		t.Fatal("hide_inactive_mode_models = false, want true")
+	}
+
+	// Explicit false
+	cfg, err = Parse([]byte("server:\n  listen_addr: ':8080'\n  hide_inactive_mode_models: false\nmodels:\n  - name: m\n    engine: mock\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.HideInactiveModeModels {
+		t.Fatal("hide_inactive_mode_models = true, want false")
+	}
+}
+
+func TestParseTemplateMergesK8sPodResourceClaims(t *testing.T) {
+	const srv = "server:\n  listen_addr: ':8080'\n"
+
+	// Template claims are inherited when the model sets none.
+	yaml := srv + `templates:
+  t:
+    k8s_pod:
+      image: vllm:latest
+      resource_claims:
+        - name: gpu
+          resource_claim_name: tpl-claim
+models:
+  - name: m
+    engine: k8s_pod
+    template: t
+`
+	cfg, err := Parse([]byte(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rcs := cfg.Models[0].K8sPod.ResourceClaims
+	if len(rcs) != 1 || rcs[0].Name != "gpu" || rcs[0].ResourceClaimName != "tpl-claim" {
+		t.Fatalf("inherited resource_claims = %+v", rcs)
+	}
+
+	// Model-level claims replace the template slice wholesale.
+	yaml = srv + `templates:
+  t:
+    k8s_pod:
+      image: vllm:latest
+      resource_claims:
+        - name: gpu
+          resource_claim_name: tpl-claim
+models:
+  - name: m
+    engine: k8s_pod
+    template: t
+    k8s_pod:
+      resource_claims:
+        - name: mem
+          resource_claim_template_name: mem-template
+`
+	cfg, err = Parse([]byte(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rcs = cfg.Models[0].K8sPod.ResourceClaims
+	if len(rcs) != 1 || rcs[0].Name != "mem" || rcs[0].ResourceClaimTemplateName != "mem-template" {
+		t.Fatalf("overriding resource_claims = %+v", rcs)
+	}
+}

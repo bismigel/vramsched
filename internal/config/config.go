@@ -117,13 +117,14 @@ type AuthConfig struct {
 
 // ServerConfig configures the HTTP listener.
 type ServerConfig struct {
-	ListenAddr           string     `yaml:"listen_addr"`
-	ReadHeaderTimeout    Duration   `yaml:"read_header_timeout"`
-	ShutdownTimeout      Duration   `yaml:"shutdown_timeout"`
-	MaxJSONBodyMB        int64      `yaml:"max_json_body_mb"`
-	MaxMultipartBodyMB   int64      `yaml:"max_multipart_body_mb"`
-	SSEKeepaliveInterval Duration   `yaml:"sse_keepalive_interval"`
-	Auth                 AuthConfig `yaml:"auth"`
+	ListenAddr             string     `yaml:"listen_addr"`
+	ReadHeaderTimeout      Duration   `yaml:"read_header_timeout"`
+	ShutdownTimeout        Duration   `yaml:"shutdown_timeout"`
+	MaxJSONBodyMB          int64      `yaml:"max_json_body_mb"`
+	MaxMultipartBodyMB     int64      `yaml:"max_multipart_body_mb"`
+	SSEKeepaliveInterval   Duration   `yaml:"sse_keepalive_interval"`
+	HideInactiveModeModels bool       `yaml:"hide_inactive_mode_models"`
+	Auth                   AuthConfig `yaml:"auth"`
 }
 
 // ObservabilityConfig configures logs, metrics, and trace export.
@@ -205,27 +206,40 @@ type K8sPodResources struct {
 	Limits   map[string]string `yaml:"limits"`
 }
 
+// K8sPodResourceClaim references a Kubernetes Dynamic Resource Allocation (DRA)
+// ResourceClaim or ResourceClaimTemplate to attach to the pod. Exactly one of
+// ResourceClaimName or ResourceClaimTemplateName must be set.
+type K8sPodResourceClaim struct {
+	// Name is the pod-spec resource claim name (used in pod.spec.resourceClaims[].name).
+	Name string `yaml:"name"`
+	// ResourceClaimName references an existing ResourceClaim object name.
+	ResourceClaimName string `yaml:"resource_claim_name"`
+	// ResourceClaimTemplateName references a ResourceClaimTemplate object name.
+	ResourceClaimTemplateName string `yaml:"resource_claim_template_name"`
+}
+
 // K8sPodConfig configures the native Kubernetes Pod engine driver.
 type K8sPodConfig struct {
-	Namespace         string            `yaml:"namespace"`
-	PodNamePrefix     string            `yaml:"pod_name_prefix"`
-	Image             string            `yaml:"image"`
-	ImagePullPolicy   string            `yaml:"image_pull_policy"`
-	Command           []string          `yaml:"command"`
-	Args              []string          `yaml:"args"`
-	Env               map[string]string `yaml:"env"`
-	ContainerPort     int               `yaml:"container_port"`
-	RuntimeClass      string            `yaml:"runtime_class"`
-	NodeName          string            `yaml:"node_name"`
-	ServiceAccount    string            `yaml:"service_account"`
-	Kubeconfig        string            `yaml:"kubeconfig"`
-	Labels            map[string]string `yaml:"labels"`
-	PriorityClassName string            `yaml:"priority_class_name"`
-	VolumeMounts      []K8sVolumeMount  `yaml:"volume_mounts"`
-	Resources         *K8sPodResources  `yaml:"resources"`
-	AdoptRunning      *bool             `yaml:"adopt_running"`
-	GPUEnvVar         string            `yaml:"gpu_env_var"`
-	GPUEnvValue       string            `yaml:"gpu_env_value"`
+	Namespace         string                `yaml:"namespace"`
+	PodNamePrefix     string                `yaml:"pod_name_prefix"`
+	Image             string                `yaml:"image"`
+	ImagePullPolicy   string                `yaml:"image_pull_policy"`
+	Command           []string              `yaml:"command"`
+	Args              []string              `yaml:"args"`
+	Env               map[string]string     `yaml:"env"`
+	ContainerPort     int                   `yaml:"container_port"`
+	RuntimeClass      string                `yaml:"runtime_class"`
+	NodeName          string                `yaml:"node_name"`
+	ServiceAccount    string                `yaml:"service_account"`
+	Kubeconfig        string                `yaml:"kubeconfig"`
+	Labels            map[string]string     `yaml:"labels"`
+	PriorityClassName string                `yaml:"priority_class_name"`
+	VolumeMounts      []K8sVolumeMount      `yaml:"volume_mounts"`
+	Resources         *K8sPodResources      `yaml:"resources"`
+	ResourceClaims    []K8sPodResourceClaim `yaml:"resource_claims"`
+	AdoptRunning      *bool                 `yaml:"adopt_running"`
+	GPUEnvVar         string                `yaml:"gpu_env_var"`
+	GPUEnvValue       string                `yaml:"gpu_env_value"`
 }
 
 // AdoptRunningEnabled reports whether the k8s_pod driver should adopt an
@@ -982,6 +996,23 @@ func (m *ModelConfig) validate(label string) error {
 				if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
 					return fmt.Errorf("%s: k8s_pod.resources.limits keys and values must not be empty", label)
 				}
+			}
+		}
+		seenClaimNames := make(map[string]struct{}, len(m.K8sPod.ResourceClaims))
+		for i, rc := range m.K8sPod.ResourceClaims {
+			rclabel := fmt.Sprintf("%s: k8s_pod.resource_claims[%d]", label, i)
+			name := strings.TrimSpace(rc.Name)
+			if name == "" {
+				return fmt.Errorf("%s: name is required", rclabel)
+			}
+			if _, dup := seenClaimNames[name]; dup {
+				return fmt.Errorf("%s: duplicate name %q", rclabel, name)
+			}
+			seenClaimNames[name] = struct{}{}
+			hasRequest := strings.TrimSpace(rc.ResourceClaimName) != ""
+			hasTemplate := strings.TrimSpace(rc.ResourceClaimTemplateName) != ""
+			if hasRequest == hasTemplate {
+				return fmt.Errorf("%s (claim %q): exactly one of resource_claim_name or resource_claim_template_name is required", rclabel, name)
 			}
 		}
 	}

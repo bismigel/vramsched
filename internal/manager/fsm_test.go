@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bismigel/vramsched/internal/config"
 	"github.com/bismigel/vramsched/internal/driver"
 )
 
@@ -624,5 +625,337 @@ func TestManagerPassesPriorityAndGPUToPriorityAdmitter(t *testing.T) {
 	}
 	if mgr.ModelGPU("prio-model") != "1" {
 		t.Fatalf("ModelGPU = %q, want 1", mgr.ModelGPU("prio-model"))
+	}
+}
+
+type closingDriver struct {
+	*driver.MockDriver
+	closeErr   error
+	closeCalls atomic.Int64
+}
+
+func (c *closingDriver) Close(context.Context) error {
+	c.closeCalls.Add(1)
+	return c.closeErr
+}
+
+func reloadModelConfig(name string, idle, sleepL2 time.Duration) *config.ModelConfig {
+	return &config.ModelConfig{
+		Name:       name,
+		Engine:     config.EngineMock,
+		IdleTTL:    config.NewDuration(idle),
+		SleepL2TTL: config.NewDuration(sleepL2),
+	}
+}
+
+func TestApplyReloadAddRemoveHardSoft(t *testing.T) {
+	ctx := context.Background()
+	keep := newMock(t, "keep", driver.MockOptions{})
+	removeOld := &closingDriver{MockDriver: newMock(t, "remove", driver.MockOptions{})}
+	hardOld := &closingDriver{MockDriver: newMock(t, "hard", driver.MockOptions{})}
+	soft := newMock(t, "soft", driver.MockOptions{})
+	mgr := newTestManager(t,
+		ModelOptions{Driver: keep, IdleTTL: time.Minute, SleepL2TTL: time.Minute},
+		ModelOptions{Driver: removeOld, IdleTTL: time.Minute, SleepL2TTL: time.Minute},
+		ModelOptions{Driver: hardOld, IdleTTL: time.Minute, SleepL2TTL: time.Minute},
+		ModelOptions{Driver: soft, IdleTTL: time.Minute, SleepL2TTL: time.Minute},
+	)
+
+	addDrv := newMock(t, "add", driver.MockOptions{})
+	hardNew := &closingDriver{MockDriver: newMock(t, "hard", driver.MockOptions{})}
+	plan := &config.Plan{
+		Added: []config.ModelChange{{
+			ID: "add", Kind: "add", New: reloadModelConfig("add", 2*time.Minute, 3*time.Minute),
+		}},
+		Removed: []config.ModelChange{{
+			ID: "remove", Kind: "remove", Old: reloadModelConfig("remove", time.Minute, time.Minute),
+		}},
+		Updated: []config.ModelChange{
+			{
+				ID: "hard", Kind: "hard",
+				Old: reloadModelConfig("hard", time.Minute, time.Minute),
+				New: reloadModelConfig("hard", 4*time.Minute, 5*time.Minute),
+			},
+			{
+				ID: "soft", Kind: "soft",
+				Old: reloadModelConfig("soft", time.Minute, time.Minute),
+				New: reloadModelConfig("soft", 6*time.Minute, 7*time.Minute),
+			},
+		},
+		Unchanged: 1,
+	}
+	built := map[string]driver.EngineDriver{"add": addDrv, "hard": hardNew}
+	if err := mgr.ApplyReload(plan, built); err != nil {
+		t.Fatalf("ApplyReload: %v", err)
+	}
+
+	if mgr.HasModel("remove") {
+		t.Fatal("removed model still present")
+	}
+	if !mgr.HasModel("add") {
+		t.Fatal("added model missing")
+	}
+	added, err := mgr.get("add")
+	if err != nil {
+		t.Fatalf("get add: %v", err)
+	}
+	if added.driver != addDrv {
+		t.Fatal("added model does not use built driver")
+	}
+	if state, _ := mgr.ModelState("add"); state != driver.StateUnloaded {
+		t.Fatalf("added state = %s, want Unloaded", state)
+	}
+	hard, _ := mgr.get("hard")
+	if hard.driver != hardNew {
+		t.Fatal("hard-changed model did not install new driver")
+	}
+	if got := time.Duration(hard.idleTTL.Load()); got != 4*time.Minute {
+		t.Fatalf("hard idleTTL = %v", got)
+	}
+	softModel, _ := mgr.get("soft")
+	if got := time.Duration(softModel.sleepL2TTL.Load()); got != 7*time.Minute {
+		t.Fatalf("soft sleepL2TTL = %v", got)
+	}
+	if removeOld.closeCalls.Load() != 1 || hardOld.closeCalls.Load() != 1 {
+		t.Fatalf("old drivers close calls: remove=%d hard=%d, want 1 each",
+			removeOld.closeCalls.Load(), hardOld.closeCalls.Load())
+	}
+	wantOrder := []string{"keep", "hard", "soft", "add"}
+	gotOrder := mgr.ModelIDs()
+	if len(gotOrder) != len(wantOrder) {
+		t.Fatalf("order = %v, want %v", gotOrder, wantOrder)
+	}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("order = %v, want %v", gotOrder, wantOrder)
+		}
+	}
+	_ = ctx
+}
+
+func TestApplyReloadStructuralRecheckRejectsActive(t *testing.T) {
+	ctx := context.Background()
+	oldDrv := newMock(t, "hard", driver.MockOptions{})
+	addedDrv := newMock(t, "added", driver.MockOptions{})
+	mgr := newTestManager(t, ModelOptions{Driver: oldDrv, IdleTTL: time.Minute, StartupTimeout: time.Second})
+	if _, err := mgr.Acquire(ctx, "hard", PriorityAPI); err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if err := mgr.Release("hard"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if state, _ := mgr.ModelState("hard"); state != driver.StateActive {
+		t.Fatalf("state = %s, want Active", state)
+	}
+
+	newHard := newMock(t, "hard", driver.MockOptions{})
+	plan := &config.Plan{
+		Added: []config.ModelChange{{ID: "added", Kind: "add", New: reloadModelConfig("added", time.Minute, time.Minute)}},
+		Updated: []config.ModelChange{{
+			ID: "hard", Kind: "hard",
+			Old: reloadModelConfig("hard", time.Minute, time.Minute),
+			New: reloadModelConfig("hard", 2*time.Minute, 2*time.Minute),
+		}},
+	}
+	err := mgr.ApplyReload(plan, map[string]driver.EngineDriver{"added": addedDrv, "hard": newHard})
+	if err == nil {
+		t.Fatal("ApplyReload succeeded on Active model, want rejection")
+	}
+	var stateErr *ReloadStateError
+	if !errors.As(err, &stateErr) {
+		t.Fatalf("error = %T %v, want *ReloadStateError", err, err)
+	}
+	if stateErr.ModelID != "hard" {
+		t.Fatalf("error model = %q, want hard", stateErr.ModelID)
+	}
+	if mgr.HasModel("added") {
+		t.Fatal("atomic reject still added model")
+	}
+	model, _ := mgr.get("hard")
+	if model.driver != oldDrv {
+		t.Fatal("atomic reject replaced driver")
+	}
+}
+
+func TestApplyReloadSoftAllowedWhileInFlight(t *testing.T) {
+	ctx := context.Background()
+	live := newMock(t, "live", driver.MockOptions{})
+	addDrv := newMock(t, "add", driver.MockOptions{})
+	mgr := newTestManager(t, ModelOptions{Driver: live, IdleTTL: time.Minute, StartupTimeout: time.Second})
+	if _, err := mgr.Acquire(ctx, "live", PriorityAPI); err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	plan := &config.Plan{
+		Added: []config.ModelChange{{ID: "add", Kind: "add", New: reloadModelConfig("add", time.Minute, time.Minute)}},
+		Updated: []config.ModelChange{{
+			ID: "live", Kind: "soft",
+			Old: reloadModelConfig("live", time.Minute, time.Minute),
+			New: reloadModelConfig("live", 2*time.Minute, 3*time.Minute),
+		}},
+	}
+	if err := mgr.ApplyReload(plan, map[string]driver.EngineDriver{"add": addDrv}); err != nil {
+		t.Fatalf("ApplyReload soft with in-flight: %v", err)
+	}
+	snap, _ := mgr.ModelSnapshot("live")
+	if snap.InFlight != 1 {
+		t.Fatalf("in-flight = %d, want 1", snap.InFlight)
+	}
+	if snap.State != driver.StateActive {
+		t.Fatalf("state = %s, want Active", snap.State)
+	}
+	if model, _ := mgr.get("live"); time.Duration(model.idleTTL.Load()) != 2*time.Minute {
+		t.Fatal("soft TTL not applied")
+	}
+	if err := mgr.Release("live"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if snap, _ := mgr.ModelSnapshot("live"); snap.InFlight != 0 {
+		t.Fatalf("in-flight after release = %d, want 0", snap.InFlight)
+	}
+}
+
+func TestApplyReloadCloseFailureTolerated(t *testing.T) {
+	drv := &closingDriver{
+		MockDriver: newMock(t, "removed", driver.MockOptions{}),
+		closeErr:   errors.New("close boom"),
+	}
+	mgr := newTestManager(t, ModelOptions{Driver: drv, IdleTTL: time.Minute})
+	plan := &config.Plan{Removed: []config.ModelChange{{
+		ID: "removed", Kind: "remove", Old: reloadModelConfig("removed", time.Minute, time.Minute),
+	}}}
+	if err := mgr.ApplyReload(plan, nil); err != nil {
+		t.Fatalf("ApplyReload with failing Close: %v", err)
+	}
+	if drv.closeCalls.Load() != 1 {
+		t.Fatalf("close calls = %d, want 1", drv.closeCalls.Load())
+	}
+	if mgr.HasModel("removed") {
+		t.Fatal("model still present")
+	}
+}
+
+func TestApplyReloadMissingBuiltDriverRejectsAtomically(t *testing.T) {
+	oldDrv := newMock(t, "m", driver.MockOptions{})
+	mgr := newTestManager(t, ModelOptions{Driver: oldDrv, IdleTTL: time.Minute})
+	plan := &config.Plan{
+		Added: []config.ModelChange{{ID: "add", Kind: "add", New: reloadModelConfig("add", time.Minute, time.Minute)}},
+		Updated: []config.ModelChange{{
+			ID: "m", Kind: "hard",
+			Old: reloadModelConfig("m", time.Minute, time.Minute),
+			New: reloadModelConfig("m", 2*time.Minute, 2*time.Minute),
+		}},
+	}
+	if err := mgr.ApplyReload(plan, map[string]driver.EngineDriver{"add": newMock(t, "add", driver.MockOptions{})}); err == nil {
+		t.Fatal("ApplyReload succeeded without hard driver, want error")
+	}
+	if mgr.HasModel("add") {
+		t.Fatal("missing-driver rejection mutated manager")
+	}
+	if model, _ := mgr.get("m"); model.driver != oldDrv {
+		t.Fatal("missing-driver rejection replaced driver")
+	}
+}
+
+func TestApplyReloadTTLAtomicRace(t *testing.T) {
+	ctx := context.Background()
+	drv := newMock(t, "m", driver.MockOptions{})
+	mgr := newTestManager(t, ModelOptions{Driver: drv, IdleTTL: time.Millisecond, StartupTimeout: time.Second})
+	if _, err := mgr.Acquire(ctx, "m", PriorityAPI); err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if err := mgr.Release("m"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			idle := time.Millisecond
+			if i%2 == 0 {
+				idle = time.Hour
+			}
+			plan := &config.Plan{Updated: []config.ModelChange{{
+				ID: "m", Kind: "soft",
+				Old: reloadModelConfig("m", time.Millisecond, time.Millisecond),
+				New: reloadModelConfig("m", idle, idle),
+			}}}
+			if err := mgr.ApplyReload(plan, nil); err != nil {
+				t.Errorf("ApplyReload: %v", err)
+				return
+			}
+		}
+	}()
+	for i := 0; i < 500; i++ {
+		mgr.SweepIdle(ctx, time.Now().Add(time.Hour))
+	}
+	<-done
+}
+
+func TestApplyReloadWarmupRace(t *testing.T) {
+	ctx := context.Background()
+	drv := newMock(t, "m", driver.MockOptions{WakeDelay: time.Millisecond})
+	mgr := newTestManager(t, ModelOptions{Driver: drv, IdleTTL: time.Minute, StartupTimeout: time.Second})
+	warmup := &config.WarmupConfig{Path: "/health", Method: "GET", Timeout: config.NewDuration(time.Second)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			var w *config.WarmupConfig
+			if i%2 == 0 {
+				w = warmup
+			}
+			newCfg := reloadModelConfig("m", time.Minute, time.Minute)
+			newCfg.Warmup = w
+			plan := &config.Plan{Updated: []config.ModelChange{{
+				ID: "m", Kind: "soft",
+				Old: reloadModelConfig("m", time.Minute, time.Minute),
+				New: newCfg,
+			}}}
+			if err := mgr.ApplyReload(plan, nil); err != nil {
+				t.Errorf("ApplyReload: %v", err)
+				return
+			}
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		if err := mgr.Wake(ctx, "m", PriorityAPI); err != nil {
+			t.Fatalf("wake: %v", err)
+		}
+	}
+	<-done
+}
+
+func TestApplyReloadAddPinnedSeedsActive(t *testing.T) {
+	pinned, err := driver.NewPinnedDriver(driver.PinnedOptions{
+		ID:                "pinned-add",
+		Endpoint:          "http://127.0.0.1:9999",
+		VRAMRequiredMB:    1024,
+		HostRAMRequiredMB: 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewPinnedDriver: %v", err)
+	}
+	mgr := newTestManager(t, ModelOptions{Driver: newMock(t, "alpha", driver.MockOptions{})})
+	mc := &config.ModelConfig{
+		Name:   "pinned-add",
+		Engine: config.EnginePinned,
+		Pinned: true,
+	}
+	plan := &config.Plan{Added: []config.ModelChange{{ID: "pinned-add", Kind: "add", New: mc}}}
+	if err := mgr.ApplyReload(plan, map[string]driver.EngineDriver{"pinned-add": pinned}); err != nil {
+		t.Fatalf("ApplyReload: %v", err)
+	}
+	snap, ok := mgr.ModelSnapshot("pinned-add")
+	if !ok {
+		t.Fatal("pinned model missing")
+	}
+	if snap.State != driver.StateActive {
+		t.Fatalf("pinned added state = %s, want Active", snap.State)
+	}
+	if !snap.Pinned {
+		t.Fatal("pinned added snapshot Pinned = false, want true")
+	}
+	if snap.Endpoint != "http://127.0.0.1:9999" {
+		t.Fatalf("pinned added endpoint = %q", snap.Endpoint)
 	}
 }

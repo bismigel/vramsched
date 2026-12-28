@@ -6,13 +6,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/bismigel/vramsched/internal/config"
 	"github.com/bismigel/vramsched/internal/driver"
 	"github.com/bismigel/vramsched/internal/obs"
 )
@@ -91,6 +96,10 @@ type ManagerOptions struct {
 	Models  []ModelOptions
 	Metrics *obs.Metrics
 	Logger  *slog.Logger
+	// DefaultMaxQueueDepth and DefaultCancelOrphanWakes apply to models added
+	// by ApplyReload. They mirror the immutable scheduler config used by Build.
+	DefaultMaxQueueDepth     int
+	DefaultCancelOrphanWakes *bool
 }
 
 // Manager owns all per-model FSMs and implements admission/eviction hooks.
@@ -106,6 +115,9 @@ type Manager struct {
 	metrics         *obs.Metrics
 	logger          *slog.Logger
 	seq             atomic.Uint64
+
+	defaultMaxQueueDepth     int
+	defaultCancelOrphanWakes *bool
 }
 
 // NewManager creates a Manager and initializes each model's state from its
@@ -116,9 +128,19 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		logger = slog.Default()
 	}
 	m := &Manager{
-		models:  make(map[string]*Model),
-		metrics: opts.Metrics,
-		logger:  logger,
+		models:                   make(map[string]*Model),
+		metrics:                  opts.Metrics,
+		logger:                   logger,
+		defaultMaxQueueDepth:     opts.DefaultMaxQueueDepth,
+		defaultCancelOrphanWakes: opts.DefaultCancelOrphanWakes,
+	}
+	if len(opts.Models) > 0 {
+		if m.defaultMaxQueueDepth == 0 {
+			m.defaultMaxQueueDepth = opts.Models[0].MaxQueueDepth
+		}
+		if m.defaultCancelOrphanWakes == nil {
+			m.defaultCancelOrphanWakes = opts.Models[0].CancelOrphanWakes
+		}
 	}
 	for _, mo := range opts.Models {
 		if mo.Driver == nil {
@@ -422,10 +444,11 @@ func (m *Manager) SweepIdle(ctx context.Context, now time.Time) {
 		if err != nil {
 			continue
 		}
+		modelDrv := model.driverSnapshot()
 		var target driver.State
 		switch snap.State {
 		case driver.StateActive:
-			if now.Sub(snap.LastUsed) < model.idleTTL {
+			if now.Sub(snap.LastUsed) < time.Duration(model.idleTTL.Load()) {
 				continue
 			}
 			if selector != nil {
@@ -434,19 +457,19 @@ func (m *Manager) SweepIdle(ctx context.Context, now time.Time) {
 				}
 			}
 			if target == "" {
-				if driver.SupportsState(model.driver, driver.StateSleepingL1) {
+				if driver.SupportsState(modelDrv, driver.StateSleepingL1) {
 					target = driver.StateSleepingL1
-				} else if driver.SupportsState(model.driver, driver.StateUnloaded) {
+				} else if driver.SupportsState(modelDrv, driver.StateUnloaded) {
 					target = driver.StateUnloaded
 				}
 			}
 		case driver.StateSleepingL1:
-			if now.Sub(snap.StateSince) < model.sleepL2TTL {
+			if now.Sub(snap.StateSince) < time.Duration(model.sleepL2TTL.Load()) {
 				continue
 			}
-			if driver.SupportsState(model.driver, driver.StateSleepingL2) {
+			if driver.SupportsState(modelDrv, driver.StateSleepingL2) {
 				target = driver.StateSleepingL2
-			} else if driver.SupportsState(model.driver, driver.StateUnloaded) {
+			} else if driver.SupportsState(modelDrv, driver.StateUnloaded) {
 				target = driver.StateUnloaded
 			}
 		}
@@ -469,7 +492,8 @@ func (m *Manager) Close(ctx context.Context) error {
 		if err != nil {
 			continue
 		}
-		if closer, ok := model.driver.(interface{ Close(context.Context) error }); ok {
+		drv := model.driverSnapshot()
+		if closer, ok := drv.(interface{ Close(context.Context) error }); ok {
 			if err := closer.Close(ctx); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -478,13 +502,287 @@ func (m *Manager) Close(ctx context.Context) error {
 	return firstErr
 }
 
+// ReloadStateError reports that a model's live state changed between the
+// reload diff and applying the plan, so the plan was rejected before mutation.
+type ReloadStateError struct {
+	ModelID string
+	Field   string
+	State   string
+	Reason  string
+}
+
+func (e *ReloadStateError) Error() string {
+	return fmt.Sprintf("model %q changed state since reload diff: state=%s (%s)", e.ModelID, e.State, e.Reason)
+}
+
+// ApplyReload applies an already-validated reload plan atomically. built must
+// contain a freshly built driver for every added and hard-changed model. The
+// plan is re-checked under manager.mu before any mutation; a state change
+// since Diff rejects the whole plan without touching any model.
+func (m *Manager) ApplyReload(plan *config.Plan, built map[string]driver.EngineDriver) error {
+	if plan == nil {
+		return errors.New("manager: reload plan is required")
+	}
+	m.mu.Lock()
+
+	// Validate everything before mutating anything.
+	affectedIDs := make([]string, 0, len(plan.Removed)+len(plan.Updated))
+	seenAffected := make(map[string]struct{})
+	needIdle := make(map[string]bool)
+	addAffected := func(id string, requiresIdle bool) {
+		if _, ok := seenAffected[id]; !ok {
+			seenAffected[id] = struct{}{}
+			affectedIDs = append(affectedIDs, id)
+		}
+		if requiresIdle {
+			needIdle[id] = true
+		}
+	}
+	for _, ch := range plan.Added {
+		if ch.ID == "" || ch.New == nil {
+			m.mu.Unlock()
+			return errors.New("manager: invalid added model in reload plan")
+		}
+		if _, exists := m.models[ch.ID]; exists {
+			m.mu.Unlock()
+			return fmt.Errorf("model %q already exists", ch.ID)
+		}
+		drv := built[ch.ID]
+		if drv == nil || drv.ID() != ch.ID {
+			m.mu.Unlock()
+			return fmt.Errorf("missing pre-built driver for model %q", ch.ID)
+		}
+	}
+	for _, ch := range plan.Removed {
+		if m.models[ch.ID] == nil {
+			m.mu.Unlock()
+			return fmt.Errorf("model %q not found for removal", ch.ID)
+		}
+		addAffected(ch.ID, true)
+	}
+	for _, ch := range plan.Updated {
+		model := m.models[ch.ID]
+		if model == nil {
+			m.mu.Unlock()
+			return fmt.Errorf("model %q not found for update", ch.ID)
+		}
+		if ch.New == nil {
+			m.mu.Unlock()
+			return fmt.Errorf("model %q has no new configuration", ch.ID)
+		}
+		if ch.Kind == "hard" {
+			drv := built[ch.ID]
+			if drv == nil || drv.ID() != ch.ID {
+				m.mu.Unlock()
+				return fmt.Errorf("missing pre-built driver for model %q", ch.ID)
+			}
+		}
+		addAffected(ch.ID, ch.Kind == "hard")
+	}
+
+	// Lock all affected models in manager order, then re-check state.
+	locked := make([]*Model, 0, len(affectedIDs))
+	unlockAll := func() {
+		for _, model := range locked {
+			model.mu.Unlock()
+		}
+		locked = nil
+	}
+	for _, id := range m.order {
+		if _, ok := seenAffected[id]; !ok {
+			continue
+		}
+		model := m.models[id]
+		if model == nil {
+			continue
+		}
+		model.mu.Lock()
+		locked = append(locked, model)
+	}
+	for _, model := range locked {
+		if !needIdle[model.id] {
+			continue
+		}
+		model.waiters.purgeCanceled()
+		if model.state != driver.StateUnloaded || model.inFlight.Load() != 0 ||
+			model.waiters.len() != 0 || model.transition != nil {
+			state := string(model.state)
+			unlockAll()
+			m.mu.Unlock()
+			return &ReloadStateError{
+				ModelID: model.id,
+				Field:   "state",
+				State:   state,
+				Reason:  "model changed state since reload diff",
+			}
+		}
+	}
+
+	// Apply additions.
+	for _, ch := range plan.Added {
+		drv := built[ch.ID]
+		opts := m.reloadModelOptions(ch.New, drv)
+		model := newModel(m, opts)
+		m.models[ch.ID] = model
+		m.order = append(m.order, ch.ID)
+	}
+
+	// Apply removals.
+	toClose := make([]driver.EngineDriver, 0, len(plan.Removed)+len(plan.Updated))
+	for _, ch := range plan.Removed {
+		model := m.models[ch.ID]
+		if model == nil {
+			continue
+		}
+		model.removed = true
+		delete(m.models, ch.ID)
+		m.order = removeModelID(m.order, ch.ID)
+		toClose = append(toClose, model.driver)
+	}
+
+	// Apply updates (hard and soft).
+	for _, ch := range plan.Updated {
+		model := m.models[ch.ID]
+		if model == nil {
+			continue
+		}
+		switch ch.Kind {
+		case "hard":
+			newDriver := built[ch.ID]
+			oldDriver := model.driver
+			model.driver = newDriver
+			model.startupTimeout = normalizedStartupTimeout(ch.New)
+			model.nodeSelector = cloneSelector(ch.New.NodeSelector)
+			model.gpu = ch.New.GPU
+			model.resolvedGPU = ""
+			model.endpoint = ""
+			model.idleTTL.Store(int64(normalizedIdleTTL(ch.New)))
+			model.sleepL2TTL.Store(int64(normalizedSleepL2TTL(ch.New)))
+			model.warmup = warmupFuncFromConfig(ch.New)
+			toClose = append(toClose, oldDriver)
+		case "soft":
+			model.idleTTL.Store(int64(normalizedIdleTTL(ch.New)))
+			model.sleepL2TTL.Store(int64(normalizedSleepL2TTL(ch.New)))
+			model.warmup = warmupFuncFromConfig(ch.New)
+		}
+	}
+
+	unlockAll()
+	m.mu.Unlock()
+
+	// Close removed and replaced drivers after the new ones are installed.
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, drv := range toClose {
+		closer, ok := drv.(interface{ Close(context.Context) error })
+		if !ok {
+			continue
+		}
+		if err := closer.Close(closeCtx); err != nil {
+			m.logger.Warn("driver close failed during reload", "model", drv.ID(), "error", err)
+		}
+	}
+	return nil
+}
+
+func removeModelID(order []string, id string) []string {
+	for i, existing := range order {
+		if existing == id {
+			return append(order[:i], order[i+1:]...)
+		}
+	}
+	return order
+}
+
+func normalizedIdleTTL(mc *config.ModelConfig) time.Duration {
+	d := mc.IdleTTL.Duration()
+	if d <= 0 {
+		return 5 * time.Minute
+	}
+	return d
+}
+
+func normalizedSleepL2TTL(mc *config.ModelConfig) time.Duration {
+	d := mc.SleepL2TTL.Duration()
+	if d <= 0 {
+		return normalizedIdleTTL(mc)
+	}
+	return d
+}
+
+func normalizedStartupTimeout(mc *config.ModelConfig) time.Duration {
+	d := mc.StartupTimeout.Duration()
+	if d <= 0 {
+		return 2 * time.Minute
+	}
+	return d
+}
+
+func (m *Manager) reloadModelOptions(mc *config.ModelConfig, drv driver.EngineDriver) ModelOptions {
+	return ModelOptions{
+		Driver:            drv,
+		IdleTTL:           normalizedIdleTTL(mc),
+		SleepL2TTL:        normalizedSleepL2TTL(mc),
+		StartupTimeout:    normalizedStartupTimeout(mc),
+		NodeSelector:      cloneSelector(mc.NodeSelector),
+		GPU:               mc.GPU,
+		MaxQueueDepth:     m.defaultMaxQueueDepth,
+		CancelOrphanWakes: m.defaultCancelOrphanWakes,
+		Warmup:            warmupFuncFromConfig(mc),
+	}
+}
+
+func warmupFuncFromConfig(mc *config.ModelConfig) WarmupFunc {
+	if mc.Warmup == nil {
+		return nil
+	}
+	apiKey := ""
+	if strings.TrimSpace(mc.APIKeyEnv) != "" {
+		apiKey = strings.TrimSpace(os.Getenv(mc.APIKeyEnv))
+	}
+	method := strings.ToUpper(strings.TrimSpace(mc.Warmup.Method))
+	path := mc.Warmup.Path
+	body := mc.Warmup.Body
+	timeout := mc.Warmup.Timeout.Duration()
+	return func(parent context.Context, endpoint string) error {
+		ctx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		target := strings.TrimRight(endpoint, "/") + path
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, target, reader)
+		if err != nil {
+			return err
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		client := &http.Client{Timeout: timeout}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("warmup %s %s returned HTTP %d", method, path, resp.StatusCode)
+		}
+		return nil
+	}
+}
+
 // Model is one model's FSM, queue, and counters.
 type Model struct {
 	manager           *Manager
 	id                string
 	driver            driver.EngineDriver
-	idleTTL           time.Duration
-	sleepL2TTL        time.Duration
+	idleTTL           atomic.Int64
+	sleepL2TTL        atomic.Int64
 	startupTimeout    time.Duration
 	nodeSelector      map[string]string
 	gpu               string
@@ -496,6 +794,7 @@ type Model struct {
 	logger            *slog.Logger
 
 	mu         sync.Mutex
+	removed    bool
 	state      driver.State
 	endpoint   string
 	transition *transition
@@ -569,7 +868,6 @@ func canTransition(from, to driver.State) bool {
 }
 
 func newModel(mgr *Manager, opts ModelOptions) *Model {
-	now := time.Now()
 	state := driver.StateUnloaded
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	if s, err := opts.Driver.State(ctx); err == nil && s.Valid() {
@@ -586,6 +884,11 @@ func newModel(mgr *Manager, opts ModelOptions) *Model {
 			endpoint = ep.Endpoint()
 		}
 	}
+	return newModelWithState(mgr, opts, state, endpoint)
+}
+
+func newModelWithState(mgr *Manager, opts ModelOptions, state driver.State, endpoint string) *Model {
+	now := time.Now()
 	cancelOrphan := true
 	if opts.CancelOrphanWakes != nil {
 		cancelOrphan = *opts.CancelOrphanWakes
@@ -594,8 +897,6 @@ func newModel(mgr *Manager, opts ModelOptions) *Model {
 		manager:           mgr,
 		id:                opts.Driver.ID(),
 		driver:            opts.Driver,
-		idleTTL:           opts.IdleTTL,
-		sleepL2TTL:        opts.SleepL2TTL,
 		startupTimeout:    opts.StartupTimeout,
 		nodeSelector:      cloneSelector(opts.NodeSelector),
 		gpu:               opts.GPU,
@@ -607,6 +908,8 @@ func newModel(mgr *Manager, opts ModelOptions) *Model {
 		state:             state,
 		endpoint:          endpoint,
 	}
+	m.idleTTL.Store(int64(opts.IdleTTL))
+	m.sleepL2TTL.Store(int64(opts.SleepL2TTL))
 	m.lastUsed.Store(now.UnixNano())
 	m.stateSince.Store(now.UnixNano())
 	return m
@@ -639,10 +942,18 @@ func (m *Model) transitionStateLocked(to driver.State) error {
 	return nil
 }
 
+func (m *Model) driverSnapshot() driver.EngineDriver {
+	m.mu.Lock()
+	drv := m.driver
+	m.mu.Unlock()
+	return drv
+}
+
 func (m *Model) snapshot() ModelSnapshot {
 	m.mu.Lock()
 	state := m.state
 	endpoint := m.endpoint
+	drv := m.driver
 	queued := m.waiters.len()
 	gpu := m.resolvedGPU
 	if gpu == "" {
@@ -682,13 +993,13 @@ func (m *Model) snapshot() ModelSnapshot {
 	return ModelSnapshot{
 		ID:                       m.id,
 		State:                    state,
-		Pinned:                   m.driver.IsPinned(),
+		Pinned:                   drv.IsPinned(),
 		InFlight:                 m.inFlight.Load(),
 		Queued:                   queued,
 		Endpoint:                 endpoint,
 		GPU:                      gpu,
-		VRAMRequiredMB:           m.driver.VRAMRequiredMB(),
-		HostRAMRequiredMB:        m.driver.HostRAMRequiredMB(),
+		VRAMRequiredMB:           drv.VRAMRequiredMB(),
+		HostRAMRequiredMB:        drv.HostRAMRequiredMB(),
 		LastUsed:                 time.Unix(0, m.lastUsed.Load()),
 		StateSince:               time.Unix(0, m.stateSince.Load()),
 		Transition:               trans,
@@ -742,6 +1053,10 @@ func (m *Model) maxPriorityLocked() Priority {
 
 func (m *Model) acquire(ctx context.Context, pri Priority, seq uint64) (string, error) {
 	m.mu.Lock()
+	if m.removed {
+		m.mu.Unlock()
+		return "", ErrModelNotFound
+	}
 	m.waiters.purgeCanceled()
 	grantableNow := m.state == driver.StateActive && m.transition == nil
 	if m.maxQueueDepth > 0 && pri != PriorityInteractive &&
@@ -878,6 +1193,7 @@ func (m *Model) runWake(op *transition, parent context.Context) {
 	m.mu.Lock()
 	pri := m.maxPriorityLocked()
 	gpuSpec := m.gpu
+	warmup := m.warmup
 	m.mu.Unlock()
 
 	shouldAbort := func() bool {
@@ -961,12 +1277,12 @@ func (m *Model) runWake(op *transition, parent context.Context) {
 
 	endpoint, err := m.driver.Acquire(ctx)
 	warmupElapsed := time.Duration(0)
-	if err == nil && m.warmup != nil {
+	if err == nil && warmup != nil {
 		m.mu.Lock()
 		m.setTransitionPhaseLocked(op, "warmup")
 		m.mu.Unlock()
 		warmupStart := time.Now()
-		if werr := m.warmup(parent, endpoint); werr != nil {
+		if werr := warmup(parent, endpoint); werr != nil {
 			m.logger.Warn("model warmup failed; proceeding to active",
 				"model", m.id, "endpoint", endpoint, "error", werr)
 		}
@@ -982,7 +1298,7 @@ func (m *Model) runWake(op *transition, parent context.Context) {
 	}
 	if err == nil {
 		m.wakeDurations = appendSampleLocked(m.wakeDurations, wakeElapsed)
-		if m.warmup != nil {
+		if warmup != nil {
 			m.warmupDurations = appendSampleLocked(m.warmupDurations, warmupElapsed)
 		}
 	}

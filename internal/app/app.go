@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bismigel/vramsched/internal/cluster"
@@ -24,6 +27,61 @@ import (
 	"github.com/bismigel/vramsched/internal/scheduler"
 	"github.com/bismigel/vramsched/internal/telemetry"
 )
+
+// ModeState exposes live proxy mode state needed by config.Diff without
+// importing the proxy package here. T23 registers the proxy implementation.
+type ModeState interface {
+	ActiveOption(mode string) string
+	Switching(mode string) bool
+}
+
+// ReloadResult summarizes an applied config reload.
+type ReloadResult struct {
+	Reloaded  bool     `json:"reloaded"`
+	Added     []string `json:"added"`
+	Removed   []string `json:"removed"`
+	Updated   []string `json:"updated"`
+	Unchanged int      `json:"unchanged"`
+}
+
+var (
+	// ErrReloadUnavailable is returned when no reload source has been configured.
+	ErrReloadUnavailable = errors.New("config reload unavailable")
+	// ErrReloadInProgress is returned when another reload is currently running.
+	ErrReloadInProgress = errors.New("config reload already in progress")
+	// ErrDemoConfig is returned when reload is requested for the in-memory demo config.
+	ErrDemoConfig = errors.New("config reload is unavailable for demo configuration")
+)
+
+// ErrReloadInvalidConfig reports a read, parse, or validation failure of the
+// reloaded config file.
+type ErrReloadInvalidConfig struct {
+	Msg string
+}
+
+func (e *ErrReloadInvalidConfig) Error() string {
+	return "invalid reloaded config: " + e.Msg
+}
+
+// ErrReloadConflicts reports one or more named conflicts that rejected reload.
+type ErrReloadConflicts struct {
+	Conflicts []config.Conflict
+}
+
+func (e *ErrReloadConflicts) Error() string {
+	return fmt.Sprintf("config reload rejected with %d conflict(s)", len(e.Conflicts))
+}
+
+// ErrReloadDriver reports a failure while pre-building a driver for an added
+// or hard-changed model. No manager state was mutated.
+type ErrReloadDriver struct {
+	Model string
+	Msg   string
+}
+
+func (e *ErrReloadDriver) Error() string {
+	return fmt.Sprintf("model %q: %s", e.Model, e.Msg)
+}
 
 // App is the fully wired scheduler service.
 type App struct {
@@ -39,6 +97,16 @@ type App struct {
 	Metrics       *obs.Metrics
 	Proxy         *proxy.Proxy
 	Handler       http.Handler
+
+	cfg atomic.Pointer[config.Config]
+
+	reloadMu        sync.Mutex
+	stateMu         sync.RWMutex
+	reloadPath      string
+	reloadDemo      bool
+	reloadSourceSet bool
+	modeState       ModeState
+	reloadHook      func(newCfg *config.Config, plan *config.Plan) error
 }
 
 // Build constructs the application from cfg. If models is nil, cfg.Models is
@@ -126,9 +194,11 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 	}
 	var err error
 	mgr, err = manager.NewManager(manager.ManagerOptions{
-		Models:  modelOpts,
-		Metrics: metrics,
-		Logger:  logger,
+		Models:                   modelOpts,
+		Metrics:                  metrics,
+		Logger:                   logger,
+		DefaultMaxQueueDepth:     cfg.Scheduler.MaxQueueDepth,
+		DefaultCancelOrphanWakes: &cancelOrphan,
 	})
 	if err != nil {
 		cleanupDrivers(modelOpts, logger)
@@ -266,7 +336,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		return src
 	})
 
-	return &App{
+	a := &App{
 		Config:        cfg,
 		Logger:        logger,
 		Manager:       mgr,
@@ -279,16 +349,207 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		Metrics:       metrics,
 		Proxy:         p,
 		Handler:       p.Handler(),
-	}, nil
+	}
+	a.cfg.Store(cfg)
+	return a, nil
+}
+
+// CurrentConfig returns the most recently applied configuration.
+func (a *App) CurrentConfig() *config.Config {
+	if cfg := a.cfg.Load(); cfg != nil {
+		return cfg
+	}
+	return a.Config
+}
+
+// SetReloadSource configures the startup config path that Reload re-reads.
+// demo marks the in-memory demo configuration, which cannot be reloaded.
+func (a *App) SetReloadSource(path string, demo bool) {
+	a.stateMu.Lock()
+	a.reloadPath = path
+	a.reloadDemo = demo
+	a.reloadSourceSet = true
+	a.stateMu.Unlock()
+}
+
+// SetModeState registers the live mode accessors used by config.Diff.
+func (a *App) SetModeState(ms ModeState) {
+	a.stateMu.Lock()
+	a.modeState = ms
+	a.stateMu.Unlock()
+}
+
+// SetReloadHook registers the post-manager apply hook (proxy map swap and
+// mode reconcile in T23). The hook must be infallible by construction: it is
+// invoked after the manager has already applied the plan and should only swap
+// atomic pointers/maps. A returned error is reported as a reload conflict.
+func (a *App) SetReloadHook(fn func(newCfg *config.Config, plan *config.Plan) error) {
+	a.stateMu.Lock()
+	a.reloadHook = fn
+	a.stateMu.Unlock()
+}
+
+// Reload reads the configured startup file, diffs it against the live config,
+// pre-builds new drivers, and applies the plan atomically to the manager before
+// invoking the registered proxy apply hook.
+func (a *App) Reload(ctx context.Context) (*ReloadResult, error) {
+	if !a.reloadMu.TryLock() {
+		return nil, ErrReloadInProgress
+	}
+	defer a.reloadMu.Unlock()
+
+	a.stateMu.RLock()
+	sourceSet := a.reloadSourceSet
+	path := a.reloadPath
+	demo := a.reloadDemo
+	modeState := a.modeState
+	hook := a.reloadHook
+	a.stateMu.RUnlock()
+
+	if !sourceSet {
+		return nil, ErrReloadUnavailable
+	}
+	if demo {
+		return nil, ErrDemoConfig
+	}
+
+	newCfg, err := config.Load(path)
+	if err != nil {
+		return nil, &ErrReloadInvalidConfig{Msg: err.Error()}
+	}
+	oldCfg := a.CurrentConfig()
+	if oldCfg == nil {
+		return nil, &ErrReloadInvalidConfig{Msg: "no active configuration"}
+	}
+
+	live := func(modelID string) (string, int64, int, bool) {
+		snap, ok := a.Manager.ModelSnapshot(modelID)
+		if !ok {
+			return "", 0, 0, false
+		}
+		return string(snap.State), snap.InFlight, snap.Queued, true
+	}
+	activeOption := func(mode string) string {
+		if modeState == nil {
+			return ""
+		}
+		return modeState.ActiveOption(mode)
+	}
+	switching := func(mode string) bool {
+		if modeState == nil {
+			return false
+		}
+		return modeState.Switching(mode)
+	}
+
+	plan, conflicts := config.Diff(oldCfg, newCfg, live, activeOption, switching)
+	if len(conflicts) > 0 {
+		return nil, &ErrReloadConflicts{Conflicts: conflicts}
+	}
+
+	built := make(map[string]driver.EngineDriver)
+	builtOrder := make([]driver.EngineDriver, 0, len(plan.Added)+len(plan.Updated))
+	buildOne := func(mc *config.ModelConfig) error {
+		drv, err := buildDriverFor(*mc, a.Manager)
+		if err != nil {
+			return err
+		}
+		built[mc.Name] = drv
+		builtOrder = append(builtOrder, drv)
+		return nil
+	}
+	for i := range plan.Added {
+		mc := plan.Added[i].New
+		if err := buildOne(mc); err != nil {
+			closeBuiltDrivers(a.Logger, builtOrder)
+			return nil, &ErrReloadDriver{Model: mc.Name, Msg: err.Error()}
+		}
+	}
+	for i := range plan.Updated {
+		if plan.Updated[i].Kind != "hard" {
+			continue
+		}
+		mc := plan.Updated[i].New
+		if err := buildOne(mc); err != nil {
+			closeBuiltDrivers(a.Logger, builtOrder)
+			return nil, &ErrReloadDriver{Model: mc.Name, Msg: err.Error()}
+		}
+	}
+
+	if err := a.Manager.ApplyReload(plan, built); err != nil {
+		closeBuiltDrivers(a.Logger, builtOrder)
+		var stateErr *manager.ReloadStateError
+		if errors.As(err, &stateErr) {
+			return nil, &ErrReloadConflicts{Conflicts: []config.Conflict{{
+				Subject: stateErr.ModelID,
+				Field:   stateErr.Field,
+				Reason:  stateErr.Reason,
+				State:   stateErr.State,
+			}}}
+		}
+		return nil, &ErrReloadInvalidConfig{Msg: err.Error()}
+	}
+
+	if hook != nil {
+		if err := hook(newCfg, plan); err != nil {
+			return nil, &ErrReloadConflicts{Conflicts: []config.Conflict{{
+				Subject: "reload",
+				Reason:  err.Error(),
+			}}}
+		}
+	}
+
+	a.cfg.Store(newCfg)
+	a.Config = newCfg
+
+	result := &ReloadResult{
+		Reloaded:  true,
+		Added:     make([]string, 0, len(plan.Added)),
+		Removed:   make([]string, 0, len(plan.Removed)),
+		Updated:   make([]string, 0, len(plan.Updated)),
+		Unchanged: plan.Unchanged,
+	}
+	for _, ch := range plan.Added {
+		result.Added = append(result.Added, ch.ID)
+	}
+	for _, ch := range plan.Removed {
+		result.Removed = append(result.Removed, ch.ID)
+	}
+	for _, ch := range plan.Updated {
+		result.Updated = append(result.Updated, ch.ID)
+	}
+	_ = ctx
+	return result, nil
+}
+
+func closeBuiltDrivers(logger *slog.Logger, drivers []driver.EngineDriver) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, drv := range drivers {
+		if drv == nil {
+			continue
+		}
+		closer, ok := drv.(interface{ Close(context.Context) error })
+		if !ok {
+			continue
+		}
+		if err := closer.Close(ctx); err != nil {
+			logger.Warn("pre-built driver close failed", "model", drv.ID(), "error", err)
+		}
+	}
 }
 
 // Start launches background sweepers until ctx is cancelled.
 func (a *App) Start(ctx context.Context) {
+	cfg := a.CurrentConfig()
 	go a.Sweeper.Run(ctx)
-	go a.Leases.RunSweeper(ctx, a.Config.Scheduler.LeaseSweepInterval.Duration(), func(l lease.Lease) {
+	go a.Leases.RunSweeper(ctx, cfg.Scheduler.LeaseSweepInterval.Duration(), func(l lease.Lease) {
 		a.Logger.Info("lease expired", "lease_id", l.ID, "holder", l.Holder, "vram_mb", l.VRAMMB)
 	})
-	go a.Registry.RunPruner(ctx, a.Config.Cluster.HeartbeatInterval.Duration(), func(ids []string) {
+	go a.Registry.RunPruner(ctx, cfg.Cluster.HeartbeatInterval.Duration(), func(ids []string) {
 		a.Logger.Info("pruned stale nodes", "nodes", ids)
 	})
 	go a.Proxy.AutoWakeModes(ctx)
@@ -325,6 +586,17 @@ func readTokenEnv(envName string) string {
 		return ""
 	}
 	return strings.TrimSpace(os.Getenv(envName))
+}
+
+// buildDriverFor builds one driver for reload pre-flight and wires process
+// exits to the live manager. Build keeps its late-bound closure because the
+// manager does not exist until all initial drivers are constructed.
+func buildDriverFor(mc config.ModelConfig, mgr *manager.Manager) (driver.EngineDriver, error) {
+	return buildDriver(mc, slog.Default(), func(err error) {
+		if mgr != nil {
+			mgr.HandleUnexpectedExit(mc.Name, err)
+		}
+	})
 }
 
 func buildDriver(mc config.ModelConfig, logger *slog.Logger, onProcessExit func(error)) (driver.EngineDriver, error) {

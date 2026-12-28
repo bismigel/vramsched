@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bismigel/vramsched/internal/cluster"
@@ -63,14 +64,7 @@ type Proxy struct {
 	telemetry            telemetry.Collector
 	metrics              *obs.Metrics
 	logger               *slog.Logger
-	modelSelector        map[string]map[string]string
-	modelVRAM            map[string]int64
-	modelAliases         map[string]string
-	modelUpstream        map[string]string
-	modelGPU             map[string]string
-	modelPinned          map[string]bool
-	modelAPIKey          map[string]string
-	modelDefaults        map[string]map[string]any
+	cfgMaps              atomic.Pointer[configMaps]
 	safetyMarginMB       int64
 	maxJSONBody          int64
 	maxMultipartBody     int64
@@ -88,6 +82,9 @@ type Proxy struct {
 
 	remoteLeaseMu sync.RWMutex
 	remoteLeases  map[string]remoteLeaseRef
+
+	reloaderMu sync.RWMutex
+	reloader   Reloader
 
 	modes           map[string]*modeEntry
 	modeIdentifiers map[string]string
@@ -136,14 +133,6 @@ func New(opts Options) *Proxy {
 		telemetry:            opts.Telemetry,
 		metrics:              opts.Metrics,
 		logger:               logger,
-		modelSelector:        opts.ModelSelector,
-		modelVRAM:            opts.ModelVRAM,
-		modelAliases:         opts.ModelAliases,
-		modelUpstream:        opts.ModelUpstream,
-		modelGPU:             opts.ModelGPU,
-		modelPinned:          opts.ModelPinned,
-		modelAPIKey:          opts.ModelAPIKey,
-		modelDefaults:        opts.ModelDefaultParams,
 		safetyMarginMB:       opts.SafetyMarginMB,
 		maxJSONBody:          maxJSON,
 		maxMultipartBody:     maxMultipart,
@@ -159,6 +148,7 @@ func New(opts Options) *Proxy {
 		modeStateFile:        opts.ModeStateFile,
 		demo:                 opts.Demo,
 	}
+	p.cfgMaps.Store(configMapsFromOptions(opts))
 	p.initModes(opts.Modes)
 	return p
 }
@@ -201,6 +191,7 @@ func (p *Proxy) Handler() http.Handler {
 	p.registerClusterRoutes(mux)
 	p.registerAdminModelRoutes(mux)
 	p.registerModeRoutes(mux)
+	p.registerReloadRoutes(mux)
 	ui.RegisterRoutes(mux)
 	return obs.HTTPMiddleware(mux)
 }
@@ -213,8 +204,12 @@ func (p *Proxy) registerAdminModelRoutes(mux *http.ServeMux) {
 }
 
 func (p *Proxy) canonicalModel(requested string) string {
-	if p.modelAliases != nil {
-		if canonical, ok := p.modelAliases[requested]; ok {
+	return p.canonicalModelWithMaps(requested, p.loadConfigMaps())
+}
+
+func (p *Proxy) canonicalModelWithMaps(requested string, cm *configMaps) string {
+	if cm != nil && cm.modelAliases != nil {
+		if canonical, ok := cm.modelAliases[requested]; ok {
 			return canonical
 		}
 	}
@@ -288,11 +283,15 @@ func (p *Proxy) handleDebugTelemetry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) aliasesFor(canonical string) []string {
-	if len(p.modelAliases) == 0 {
+	return aliasesFromMaps(p.loadConfigMaps(), canonical)
+}
+
+func aliasesFromMaps(cm *configMaps, canonical string) []string {
+	if cm == nil || len(cm.modelAliases) == 0 {
 		return nil
 	}
 	var out []string
-	for alias, target := range p.modelAliases {
+	for alias, target := range cm.modelAliases {
 		if target == canonical {
 			out = append(out, alias)
 		}
@@ -320,6 +319,7 @@ func (p *Proxy) modelObject(id string, state string, pinned bool, gpu string, al
 }
 
 func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
+	cm := p.loadConfigMaps()
 	snaps := p.manager.Snapshots()
 	data := make([]map[string]any, 0, len(snaps))
 	seen := make(map[string]bool, len(snaps))
@@ -329,17 +329,17 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 		seen[s.ID] = true
 		states[s.ID] = string(s.State)
 		pins[s.ID] = s.Pinned
-		data = append(data, p.modelObject(s.ID, string(s.State), s.Pinned, s.GPU, p.aliasesFor(s.ID)))
+		data = append(data, p.modelObject(s.ID, string(s.State), s.Pinned, s.GPU, aliasesFromMaps(cm, s.ID)))
 	}
 	// Include aliases as servable model entries.
-	if len(p.modelAliases) > 0 {
-		aliases := make([]string, 0, len(p.modelAliases))
-		for alias := range p.modelAliases {
+	if len(cm.modelAliases) > 0 {
+		aliases := make([]string, 0, len(cm.modelAliases))
+		for alias := range cm.modelAliases {
 			aliases = append(aliases, alias)
 		}
 		sort.Strings(aliases)
 		for _, alias := range aliases {
-			canonical := p.modelAliases[alias]
+			canonical := cm.modelAliases[alias]
 			if seen[alias] {
 				continue
 			}
@@ -374,10 +374,7 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 					continue
 				}
 				seen[modelID] = true
-				pinned := false
-				if p.modelPinned != nil {
-					pinned = p.modelPinned[modelID]
-				}
+				pinned := cm.modelPinned != nil && cm.modelPinned[modelID]
 				data = append(data, map[string]any{
 					"id":       modelID,
 					"object":   "model",
@@ -404,9 +401,10 @@ func (p *Proxy) handleModelGet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, obj)
 		return
 	}
-	canonical := p.canonicalModel(requested)
+	cm := p.loadConfigMaps()
+	canonical := p.canonicalModelWithMaps(requested, cm)
 	if snap, ok := p.manager.ModelSnapshot(canonical); ok {
-		obj := p.modelObject(canonical, string(snap.State), snap.Pinned, snap.GPU, p.aliasesFor(canonical))
+		obj := p.modelObject(canonical, string(snap.State), snap.Pinned, snap.GPU, aliasesFromMaps(cm, canonical))
 		if requested != canonical {
 			obj["id"] = requested
 			obj["alias_of"] = canonical
@@ -417,11 +415,8 @@ func (p *Proxy) handleModelGet(w http.ResponseWriter, r *http.Request) {
 	if p.registry != nil {
 		for _, node := range p.registry.List() {
 			if state, ok := node.Models[canonical]; ok {
-				pinned := false
-				if p.modelPinned != nil {
-					pinned = p.modelPinned[canonical]
-				}
-				obj := p.modelObject(canonical, state, pinned, "", p.aliasesFor(canonical))
+				pinned := cm.modelPinned != nil && cm.modelPinned[canonical]
+				obj := p.modelObject(canonical, state, pinned, "", aliasesFromMaps(cm, canonical))
 				obj["owned_by"] = "vramsched-node/" + node.NodeID
 				if requested != canonical {
 					obj["id"] = requested
@@ -477,17 +472,18 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	canonical, merr := p.resolveRequestModel(model)
+	cm := p.loadConfigMaps()
+	canonical, merr := p.resolveRequestModelWithMaps(model, cm)
 	if merr != nil {
 		writeModeAccessError(w, merr)
 		return
 	}
 	metricModel = canonical
 	targetModel := canonical
-	if upstream := p.modelUpstream[canonical]; upstream != "" {
+	if upstream := cm.modelUpstream[canonical]; upstream != "" {
 		targetModel = upstream
 	}
-	defaults := p.modelDefaults[canonical]
+	defaults := cm.modelDefaults[canonical]
 	if isMultipart {
 		if targetModel != model {
 			newCleanup, rerr := RewriteMultipartModel(r, targetModel)
@@ -512,7 +508,7 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 	// Local model: acquire through the FSM/admission controller.
 	if p.manager.HasModel(canonical) {
 		if p.shouldCommitSSE(r, stream, canonical) {
-			p.handleCommittedSSE(w, r, model, canonical, pri, holder)
+			p.handleCommittedSSE(w, r, model, canonical, pri, holder, cm)
 			return
 		}
 		endpoint, err := p.manager.Acquire(r.Context(), canonical, pri)
@@ -528,7 +524,7 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 		p.logger.Debug("forwarding model request",
 			"model", canonical, "requested_model", model, "priority", pri.String(), "holder", holder,
 			"endpoint", endpoint, "trace_id", obs.TraceID(r.Context()))
-		wrote, perr := p.forwardOnce(w, r, endpoint, p.modelAPIKey[canonical], true)
+		wrote, perr := p.forwardOnce(w, r, endpoint, cm.modelAPIKey[canonical], true)
 		if !wrote {
 			p.writeProxyError(w, perr)
 		}
@@ -554,6 +550,7 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) selectRemoteNodes(model string) []scheduler.NodeScore {
+	cm := p.loadConfigMaps()
 	nodes := p.registry.List()
 	withModel := make([]cluster.Node, 0, len(nodes))
 	for _, n := range nodes {
@@ -563,9 +560,9 @@ func (p *Proxy) selectRemoteNodes(model string) []scheduler.NodeScore {
 	}
 	req := scheduler.PlacementRequest{
 		ModelID:            model,
-		NodeSelector:       p.modelSelector[model],
-		GPU:                p.modelGPU[model],
-		VRAMRequiredMB:     p.modelVRAM[model],
+		NodeSelector:       cm.modelSelector[model],
+		GPU:                cm.modelGPU[model],
+		VRAMRequiredMB:     cm.modelVRAM[model],
 		SafetyMarginMB:     p.safetyMarginMB,
 		MaxHeartbeatAge:    p.registry.TTL(),
 		Now:                time.Now().UTC(),

@@ -510,8 +510,12 @@ func (p *Proxy) modeSnapshotByName(name string) (modeSnapshot, bool) {
 //   - requests targeting an off mode fail fast with 503 Retry-After
 //   - direct requests for an inactive option of a mode are rejected with 409
 func (p *Proxy) resolveRequestModel(requested string) (string, *modeAccessError) {
-	if p.modelAliases != nil {
-		if canonical, ok := p.modelAliases[requested]; ok {
+	return p.resolveRequestModelWithMaps(requested, p.loadConfigMaps())
+}
+
+func (p *Proxy) resolveRequestModelWithMaps(requested string, cm *configMaps) (string, *modeAccessError) {
+	if cm != nil && cm.modelAliases != nil {
+		if canonical, ok := cm.modelAliases[requested]; ok {
 			requested = canonical
 		}
 	}

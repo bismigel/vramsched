@@ -1,14 +1,22 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/bismigel/vramsched/internal/app"
+	"github.com/bismigel/vramsched/internal/config"
 )
 
 func captureStdout(t *testing.T, fn func() error) (string, error) {
@@ -103,5 +111,80 @@ func TestCheckInitOverwrite(t *testing.T) {
 	}
 	if !strings.HasSuffix(wantMsg, "use --force to overwrite") {
 		t.Fatal("unreachable sanity check")
+	}
+}
+
+type fakeSIGHUPReloader struct {
+	mu    sync.Mutex
+	calls int
+	res   *app.ReloadResult
+	err   error
+}
+
+func (f *fakeSIGHUPReloader) Reload(ctx context.Context) (*app.ReloadResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.res, f.err
+}
+
+func (f *fakeSIGHUPReloader) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeSIGHUPReloader) setResult(res *app.ReloadResult, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.res = res
+	f.err = err
+}
+
+func TestHandleSIGHUPReloadsInvokesReloadAndNeverExits(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan os.Signal, 2)
+	fake := &fakeSIGHUPReloader{res: &app.ReloadResult{
+		Reloaded: true, Added: []string{}, Removed: []string{}, Updated: []string{}, Unchanged: 2,
+	}}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	done := make(chan struct{})
+	go func() {
+		handleSIGHUPReloads(ctx, ch, fake, logger)
+		close(done)
+	}()
+
+	ch <- syscall.SIGHUP
+	waitCalls := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if fake.count() == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("reload calls = %d, want %d", fake.count(), want)
+	}
+	waitCalls(1)
+
+	// A rejected reload (named conflicts) is logged and the loop continues.
+	fake.setResult(nil, &app.ErrReloadConflicts{Conflicts: []config.Conflict{{
+		Subject: "alpha", Field: "vram_mb", Reason: "hard change requires Unloaded", State: "Active",
+	}}})
+	ch <- syscall.SIGHUP
+	waitCalls(2)
+
+	select {
+	case <-done:
+		t.Fatal("handleSIGHUPReloads exited without ctx cancellation")
+	default:
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handleSIGHUPReloads did not exit on ctx cancellation")
 	}
 }

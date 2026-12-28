@@ -222,6 +222,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		},
 		MetricsPath:          cfg.Observability.MetricsPath,
 		SSEKeepaliveInterval: cfg.Server.SSEKeepaliveInterval.Duration(),
+		Demo:                 cfg.Demo,
 	})
 	mgr.SetIdleExempt(p.IsModelIdleExempt)
 	_ = ctx

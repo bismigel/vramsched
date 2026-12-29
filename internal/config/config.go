@@ -72,6 +72,7 @@ type Config struct {
 	Telemetry     TelemetryConfig        `yaml:"telemetry"`
 	Scheduler     SchedulerConfig        `yaml:"scheduler"`
 	Cluster       ClusterConfig          `yaml:"cluster"`
+	Jobs          *JobsConfig            `yaml:"jobs,omitempty"`
 	Templates     map[string]ModelConfig `yaml:"templates"`
 	Models        []ModelConfig          `yaml:"models"`
 	Modes         map[string]ModeConfig  `yaml:"modes"`
@@ -431,6 +432,7 @@ func (c *Config) applyDefaults() {
 	if !c.Cluster.NodeTTL.IsSet() {
 		c.Cluster.NodeTTL = NewDuration(30 * time.Second)
 	}
+	c.Jobs.applyDefaults()
 
 	for i := range c.Models {
 		m := &c.Models[i]
@@ -623,6 +625,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Cluster.AuthTokenEnv != "" && !envVarNameRe.MatchString(c.Cluster.AuthTokenEnv) {
 		return fmt.Errorf("cluster.auth_token_env %q must be an environment variable name", c.Cluster.AuthTokenEnv)
+	}
+	if err := c.Jobs.validate(); err != nil {
+		return err
 	}
 
 	if len(c.Models) == 0 {

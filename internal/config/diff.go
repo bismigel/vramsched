@@ -64,6 +64,9 @@ func Diff(old, new *Config, live func(modelID string) (state string, inFlight in
 	if !semEqual(old.Cluster, new.Cluster) {
 		conflicts = append(conflicts, Conflict{Subject: "cluster", Reason: "requires restart"})
 	}
+	if !semEqual(old.Jobs, new.Jobs) {
+		conflicts = append(conflicts, Conflict{Subject: "jobs", Reason: "requires restart"})
+	}
 
 	if live == nil {
 		live = func(string) (string, int64, int, bool) { return "", 0, 0, false }

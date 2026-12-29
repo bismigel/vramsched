@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -855,6 +856,426 @@ func TestEvictorResolveTargetsErrorStaysPlainSentinel(t *testing.T) {
 	}
 	if err == nil || !stringsContains(err.Error(), "GPU index 5 not found") {
 		t.Fatalf("error = %v, want wrapped config detail", err)
+	}
+}
+
+type freshCollectorFunc func(context.Context) (telemetry.Snapshot, error)
+
+func (f freshCollectorFunc) Collect(context.Context) (telemetry.Snapshot, error) {
+	return telemetry.Snapshot{}, errors.New("scheduler test: Collect called instead of CollectFresh")
+}
+
+func (f freshCollectorFunc) CollectFresh(ctx context.Context) (telemetry.Snapshot, error) {
+	return f(ctx)
+}
+
+func TestEvictorAdmitIdleJobSuccessUsesCanonicalGPU(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	probes := 0
+	collector := freshCollectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		probes++
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 1000, VRAMFreeMB: 1000}
+		g1 := telemetry.GPUDevice{Index: 1, Vendor: "nvidia", VRAMTotalMB: 2000, VRAMUsedMB: 500, VRAMFreeMB: 1500}
+		return telemetry.Snapshot{
+			GPUAvailable: true, VRAMTotalMB: 3000, VRAMUsedMB: 500, VRAMFreeMB: 2500,
+			GPUs: []telemetry.GPUDevice{g0, g1}, MemTotalMB: 0, MemAvailableMB: 0,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{
+		Collector: collector, SafetyMarginMB: 128, RAMBufferMB: 1024,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	evictor.SetLeaseReserveByGPU(func(gpu string) int64 {
+		if gpu == "1" {
+			return 100
+		}
+		return 0
+	})
+	var callbackLabels []string
+	label, err := evictor.AdmitIdleJob(context.Background(), AdmissionRequest{
+		ModelID: "job", GPU: "1", VRAMMB: 512, HostRAMMB: 0,
+		Priority: manager.PriorityInteractive, Warm: true,
+		OnAdmitted: func(resolvedGPU string) error {
+			callbackLabels = append(callbackLabels, resolvedGPU)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("AdmitIdleJob: %v", err)
+	}
+	if label != "1" {
+		t.Fatalf("resolved label = %q, want 1", label)
+	}
+	if len(callbackLabels) != 1 || callbackLabels[0] != "1" {
+		t.Fatalf("callback labels = %v, want exactly [1]", callbackLabels)
+	}
+	if probes != 2 {
+		t.Fatalf("fresh telemetry probes = %d, want initial and in-queue reads", probes)
+	}
+}
+
+func TestEvictorAdmitIdleJobPropagatesCallbackError(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	collector := collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 1000, VRAMFreeMB: 1000}
+		return telemetry.Snapshot{
+			GPUAvailable: true, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 1000, MemAvailableMB: 1000,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector})
+	callbackErr := errors.New("idle job callback failed")
+	callbackCalls := 0
+	_, err := evictor.AdmitIdleJob(context.Background(), AdmissionRequest{
+		ModelID: "job", GPU: "0", VRAMMB: 100,
+		OnAdmitted: func(string) error {
+			callbackCalls++
+			return callbackErr
+		},
+	})
+	if err != callbackErr {
+		t.Fatalf("error = %v, want exact callback error %v", err, callbackErr)
+	}
+	if callbackCalls != 1 {
+		t.Fatalf("callback calls = %d, want 1", callbackCalls)
+	}
+}
+
+func TestEvictorAdmitIdleJobRejectsInvalidRequestBeforeProbing(t *testing.T) {
+	tests := []struct {
+		name        string
+		req         AdmissionRequest
+		nilCallback bool
+	}{
+		{name: "zero VRAM", req: AdmissionRequest{GPU: "0", VRAMMB: 0}},
+		{name: "negative VRAM", req: AdmissionRequest{GPU: "0", VRAMMB: -1}},
+		{name: "negative host RAM", req: AdmissionRequest{GPU: "0", VRAMMB: 1, HostRAMMB: -1}},
+		{name: "empty GPU", req: AdmissionRequest{VRAMMB: 1}},
+		{name: "auto GPU", req: AdmissionRequest{GPU: "auto", VRAMMB: 1}},
+		{name: "leading zero", req: AdmissionRequest{GPU: "00", VRAMMB: 1}},
+		{name: "plus sign", req: AdmissionRequest{GPU: "+0", VRAMMB: 1}},
+		{name: "negative index", req: AdmissionRequest{GPU: "-1", VRAMMB: 1}},
+		{name: "whitespace", req: AdmissionRequest{GPU: " 0", VRAMMB: 1}},
+		{name: "multiple GPUs", req: AdmissionRequest{GPU: "0,1", VRAMMB: 1}},
+		{name: "nil callback", req: AdmissionRequest{GPU: "0", VRAMMB: 1}, nilCallback: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newEvictTestManager(t)
+			probes := 0
+			callbacks := 0
+			collector := collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+				probes++
+				g0 := telemetry.GPUDevice{Index: 0, VRAMTotalMB: 1000, VRAMFreeMB: 1000}
+				return telemetry.Snapshot{GPUAvailable: true, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+					GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 1000, MemAvailableMB: 1000}, nil
+			})
+			evictor := NewEvictor(mgr, EvictorOptions{Collector: collector})
+			req := tc.req
+			if !tc.nilCallback {
+				req.OnAdmitted = func(string) error {
+					callbacks++
+					return nil
+				}
+			}
+			_, err := evictor.AdmitIdleJob(context.Background(), req)
+			if err == nil {
+				t.Fatal("invalid idle-job request succeeded")
+			}
+			if !stringsContains(err.Error(), "scheduler:") {
+				t.Fatalf("error = %v, want descriptive scheduler error", err)
+			}
+			if tc.req.GPU != "" && stringsContains(err.Error(), tc.req.GPU) {
+				t.Fatalf("error echoes rejected GPU selector %q: %v", tc.req.GPU, err)
+			}
+			if probes != 0 || callbacks != 0 {
+				t.Fatalf("probes = %d, callbacks = %d; invalid request must not probe or callback", probes, callbacks)
+			}
+		})
+	}
+}
+
+func TestEvictorAdmitIdleJobRejectsMarginOverflowBeforeProbing(t *testing.T) {
+	tests := []struct {
+		name           string
+		req            AdmissionRequest
+		safetyMarginMB int64
+		ramBufferMB    int64
+	}{
+		{
+			name:           "VRAM request overflow",
+			req:            AdmissionRequest{GPU: "0", VRAMMB: math.MaxInt64},
+			safetyMarginMB: 1,
+		},
+		{
+			name:           "VRAM margin overflow",
+			req:            AdmissionRequest{GPU: "0", VRAMMB: 1},
+			safetyMarginMB: math.MaxInt64,
+		},
+		{
+			name:        "RAM request overflow",
+			req:         AdmissionRequest{GPU: "0", VRAMMB: 1, HostRAMMB: math.MaxInt64},
+			ramBufferMB: 1,
+		},
+		{
+			name:        "RAM buffer overflow",
+			req:         AdmissionRequest{GPU: "0", VRAMMB: 1, HostRAMMB: 1},
+			ramBufferMB: math.MaxInt64,
+		},
+		{
+			name:           "negative VRAM margin",
+			req:            AdmissionRequest{GPU: "0", VRAMMB: 1},
+			safetyMarginMB: -1,
+		},
+		{
+			name:        "negative RAM margin",
+			req:         AdmissionRequest{GPU: "0", VRAMMB: 1, HostRAMMB: 1},
+			ramBufferMB: -1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newEvictTestManager(t)
+			probes := 0
+			callbacks := 0
+			collector := collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+				probes++
+				g0 := telemetry.GPUDevice{Index: 0, VRAMTotalMB: 1000, VRAMFreeMB: 1000}
+				return telemetry.Snapshot{GPUAvailable: true, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+					GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 1000, MemAvailableMB: 1000}, nil
+			})
+			evictor := NewEvictor(mgr, EvictorOptions{
+				Collector: collector, SafetyMarginMB: tc.safetyMarginMB, RAMBufferMB: tc.ramBufferMB,
+			})
+			req := tc.req
+			req.OnAdmitted = func(string) error {
+				callbacks++
+				return nil
+			}
+			_, err := evictor.AdmitIdleJob(context.Background(), req)
+			if err == nil {
+				t.Fatal("invalid idle-job margin succeeded")
+			}
+			if !stringsContains(err.Error(), "scheduler:") {
+				t.Fatalf("error = %v, want descriptive scheduler error", err)
+			}
+			if probes != 0 || callbacks != 0 {
+				t.Fatalf("probes = %d, callbacks = %d; invalid margin must not probe or callback", probes, callbacks)
+			}
+		})
+	}
+}
+
+func TestEvictorAdmitIdleJobTelemetryFailsClosed(t *testing.T) {
+	validGPU := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 1000, VRAMFreeMB: 1000}
+	tests := []struct {
+		name      string
+		collector telemetry.Collector
+		gpu       string
+	}{
+		{name: "nil collector", collector: nil, gpu: "0"},
+		{name: "collect error", collector: collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+			return telemetry.Snapshot{}, errors.New("telemetry failed")
+		}), gpu: "0"},
+		{name: "GPU unavailable", collector: collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+			return telemetry.Snapshot{GPUAvailable: false, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+				GPUs: []telemetry.GPUDevice{validGPU}, MemTotalMB: 1000, MemAvailableMB: 1000}, nil
+		}), gpu: "0"},
+		{name: "aggregate total unavailable", collector: collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+			return telemetry.Snapshot{GPUAvailable: true, VRAMTotalMB: 0, GPUs: []telemetry.GPUDevice{validGPU},
+				MemTotalMB: 1000, MemAvailableMB: 1000}, nil
+		}), gpu: "0"},
+		{name: "aggregate only", collector: collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+			return telemetry.Snapshot{GPUAvailable: true, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+				MemTotalMB: 1000, MemAvailableMB: 1000}, nil
+		}), gpu: "0"},
+		{name: "selected device missing", collector: collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+			return telemetry.Snapshot{GPUAvailable: true, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+				GPUs: []telemetry.GPUDevice{validGPU}, MemTotalMB: 1000, MemAvailableMB: 1000}, nil
+		}), gpu: "1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newEvictTestManager(t)
+			evictor := NewEvictor(mgr, EvictorOptions{Collector: tc.collector, RequireTelemetry: false})
+			callbacks := 0
+			_, err := evictor.AdmitIdleJob(context.Background(), AdmissionRequest{
+				ModelID: "job", GPU: tc.gpu, VRAMMB: 1,
+				OnAdmitted: func(string) error {
+					callbacks++
+					return nil
+				},
+			})
+			if err == nil {
+				t.Fatal("idle-job request succeeded without usable telemetry")
+			}
+			if callbacks != 0 {
+				t.Fatalf("callback calls = %d, want 0", callbacks)
+			}
+		})
+	}
+}
+
+func TestEvictorAdmitIdleJobRechecksTelemetry(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	probes := 0
+	collector := collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		probes++
+		if probes > 1 {
+			return telemetry.Snapshot{}, errors.New("second telemetry probe failed")
+		}
+		g0 := telemetry.GPUDevice{Index: 0, VRAMTotalMB: 1000, VRAMFreeMB: 1000}
+		return telemetry.Snapshot{GPUAvailable: true, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 1000, MemAvailableMB: 1000}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector})
+	callbacks := 0
+	_, err := evictor.AdmitIdleJob(context.Background(), AdmissionRequest{
+		ModelID: "job", GPU: "0", VRAMMB: 1,
+		OnAdmitted: func(string) error {
+			callbacks++
+			return nil
+		},
+	})
+	if err == nil || !stringsContains(err.Error(), "second telemetry probe failed") {
+		t.Fatalf("error = %v, want second telemetry failure", err)
+	}
+	if probes != 2 || callbacks != 0 {
+		t.Fatalf("probes = %d, callbacks = %d; want 2 and 0", probes, callbacks)
+	}
+}
+
+func TestEvictorAdmitIdleJobDoesNotEvictIdleModel(t *testing.T) {
+	victim, err := driver.NewMockDriver("idle-victim", driver.MockOptions{VRAMRequiredMB: 800})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := newEvictTestManager(t, manager.ModelOptions{
+		Driver: victim, IdleTTL: time.Minute, StartupTimeout: time.Second,
+		NodeSelector: map[string]string{"gpu": "0"},
+	})
+	ctx := context.Background()
+	if _, err := mgr.Acquire(ctx, "idle-victim", manager.PriorityAPI); err != nil {
+		t.Fatal(err)
+	}
+	_ = mgr.Release("idle-victim")
+	collector := collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		var used int64
+		for _, snapshot := range mgr.Snapshots() {
+			if snapshot.State == driver.StateActive {
+				used += snapshot.VRAMRequiredMB
+			}
+		}
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 1000, VRAMUsedMB: used, VRAMFreeMB: 1000 - used}
+		return telemetry.Snapshot{
+			GPUAvailable: true, VRAMTotalMB: 1000, VRAMUsedMB: used, VRAMFreeMB: 1000 - used,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: 65536,
+		}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, SafetyMarginMB: 100})
+	evictor.SetLeaseReserveByGPU(func(gpu string) int64 {
+		if gpu == "0" {
+			return 100
+		}
+		return 0
+	})
+	callbacks := 0
+	_, err = evictor.AdmitIdleJob(ctx, AdmissionRequest{
+		ModelID: "job", GPU: "0", VRAMMB: 500,
+		OnAdmitted: func(string) error {
+			callbacks++
+			return nil
+		},
+	})
+	var capacityErr *CapacityError
+	if !errors.As(err, &capacityErr) {
+		t.Fatalf("error = %T %v, want *CapacityError", err, err)
+	}
+	if capacityErr.Kind != "vram" || capacityErr.RequiredMB != 600 || capacityErr.FreeMB != 100 {
+		t.Fatalf("capacity error = %+v, want VRAM required 600 and free 100", capacityErr)
+	}
+	if callbacks != 0 {
+		t.Fatalf("callback calls = %d, want 0", callbacks)
+	}
+	snapshot, _ := mgr.ModelSnapshot("idle-victim")
+	if snapshot.State != driver.StateActive {
+		t.Fatalf("idle model state = %s, want unchanged Active", snapshot.State)
+	}
+}
+
+func TestEvictorAdmitIdleJobDoesNotDemoteL1ForRAM(t *testing.T) {
+	victim, err := driver.NewMockDriver("l1-victim", driver.MockOptions{
+		VRAMRequiredMB: 100, HostRAMRequiredMB: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := newEvictTestManager(t, manager.ModelOptions{
+		Driver: victim, IdleTTL: time.Minute, StartupTimeout: time.Second,
+	})
+	ctx := context.Background()
+	if _, err := mgr.Acquire(ctx, "l1-victim", manager.PriorityAPI); err != nil {
+		t.Fatal(err)
+	}
+	_ = mgr.Release("l1-victim")
+	memAvailable := int64(65536)
+	collector := collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, Vendor: "nvidia", VRAMTotalMB: 1000, VRAMFreeMB: 1000}
+		return telemetry.Snapshot{
+			GPUAvailable: true, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 65536, MemAvailableMB: memAvailable,
+		}, nil
+	})
+	if err := mgr.Evict(ctx, "l1-victim", driver.StateSleepingL1); err != nil {
+		t.Fatal(err)
+	}
+	memAvailable = 1024
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, RAMBufferMB: 1024})
+	callbacks := 0
+	_, err = evictor.AdmitIdleJob(ctx, AdmissionRequest{
+		ModelID: "job", GPU: "0", VRAMMB: 100, HostRAMMB: 4096,
+		OnAdmitted: func(string) error {
+			callbacks++
+			return nil
+		},
+	})
+	var capacityErr *CapacityError
+	if !errors.As(err, &capacityErr) {
+		t.Fatalf("error = %T %v, want *CapacityError", err, err)
+	}
+	if capacityErr.Kind != "ram" || capacityErr.RequiredMB != 5120 || capacityErr.FreeMB != 1024 {
+		t.Fatalf("capacity error = %+v, want RAM required 5120 and free 1024", capacityErr)
+	}
+	if callbacks != 0 {
+		t.Fatalf("callback calls = %d, want 0", callbacks)
+	}
+	snapshot, _ := mgr.ModelSnapshot("l1-victim")
+	if snapshot.State != driver.StateSleepingL1 {
+		t.Fatalf("L1 model state = %s, want unchanged SleepingL1", snapshot.State)
+	}
+}
+
+func TestEvictorAdmitIdleJobUnknownRequiredRAMFailsClosed(t *testing.T) {
+	mgr := newEvictTestManager(t)
+	collector := collectorFunc(func(context.Context) (telemetry.Snapshot, error) {
+		g0 := telemetry.GPUDevice{Index: 0, VRAMTotalMB: 1000, VRAMFreeMB: 1000}
+		return telemetry.Snapshot{GPUAvailable: true, VRAMTotalMB: 1000, VRAMFreeMB: 1000,
+			GPUs: []telemetry.GPUDevice{g0}, MemTotalMB: 0, MemAvailableMB: 0}, nil
+	})
+	evictor := NewEvictor(mgr, EvictorOptions{Collector: collector, RAMBufferMB: 1024})
+	callbacks := 0
+	_, err := evictor.AdmitIdleJob(context.Background(), AdmissionRequest{
+		ModelID: "job", GPU: "0", VRAMMB: 100, HostRAMMB: 1,
+		OnAdmitted: func(string) error {
+			callbacks++
+			return nil
+		},
+	})
+	if err == nil || !stringsContains(err.Error(), "host RAM telemetry unavailable") {
+		t.Fatalf("error = %v, want unknown host RAM failure", err)
+	}
+	if callbacks != 0 {
+		t.Fatalf("callback calls = %d, want 0", callbacks)
 	}
 }
 

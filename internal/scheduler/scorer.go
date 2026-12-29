@@ -31,34 +31,62 @@ type NodeScore struct {
 	Reasons []string     `json:"reasons,omitempty"`
 }
 
-// ScoreNodes hard-filters nodes by heartbeat freshness, node_selector, model
-// presence (when RequireModel is true), per-GPU or aggregate total VRAM
-// capacity, then soft-scores:
+// NodeRejectionCode identifies the first placement filter that rejected a node.
+type NodeRejectionCode string
+
+const (
+	NodeRejectionStaleHeartbeat         NodeRejectionCode = "stale_heartbeat"
+	NodeRejectionSelectorMismatch       NodeRejectionCode = "selector_mismatch"
+	NodeRejectionRequiredModelMissing   NodeRejectionCode = "required_model_missing"
+	NodeRejectionGPUSelectorUnavailable NodeRejectionCode = "gpu_selector_unavailable"
+	NodeRejectionInsufficientTotalVRAM  NodeRejectionCode = "insufficient_total_vram"
+)
+
+// NodeRejection explains why a node was not eligible for placement.
+type NodeRejection struct {
+	NodeID string            `json:"node_id"`
+	Code   NodeRejectionCode `json:"code"`
+}
+
+// PlacementEvaluation contains eligible nodes and ordered rejection reasons.
+type PlacementEvaluation struct {
+	Eligible []NodeScore     `json:"eligible"`
+	Rejected []NodeRejection `json:"rejected"`
+}
+
+// ExplainPlacement hard-filters nodes by heartbeat freshness, node_selector,
+// model presence (when RequireModel is true), per-GPU or aggregate total VRAM
+// capacity, then soft-scores eligible nodes:
 //
 //	+100 model already Active on node
 //	+50  model SleepingL1 on node
 //	+20  fits in live free VRAM (minus lease reservations) without eviction
 //	-10  per queued or optimistic in-flight request on node
-func ScoreNodes(nodes []cluster.Node, req PlacementRequest) []NodeScore {
+func ExplainPlacement(nodes []cluster.Node, req PlacementRequest) PlacementEvaluation {
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	var scores []NodeScore
+	var evaluation PlacementEvaluation
 	for _, node := range nodes {
 		if req.MaxHeartbeatAge > 0 && now.Sub(node.LastHeartbeat) > req.MaxHeartbeatAge {
+			evaluation.Rejected = append(evaluation.Rejected, NodeRejection{NodeID: node.NodeID, Code: NodeRejectionStaleHeartbeat})
 			continue
 		}
 		if !matchesSelector(node, req.NodeSelector) {
+			evaluation.Rejected = append(evaluation.Rejected, NodeRejection{NodeID: node.NodeID, Code: NodeRejectionSelectorMismatch})
 			continue
 		}
 		if req.RequireModel {
 			if _, ok := node.Models[req.ModelID]; !ok {
+				evaluation.Rejected = append(evaluation.Rejected, NodeRejection{NodeID: node.NodeID, Code: NodeRejectionRequiredModelMissing})
 				continue
 			}
 		}
-		resolved, ok := filterNodeCapacity(node, req)
-		if !ok {
+
+		resolved, rejectionCode := filterNodeCapacity(node, req)
+		if rejectionCode != "" {
+			evaluation.Rejected = append(evaluation.Rejected, NodeRejection{NodeID: node.NodeID, Code: rejectionCode})
 			continue
 		}
 
@@ -85,15 +113,20 @@ func ScoreNodes(nodes []cluster.Node, req PlacementRequest) []NodeScore {
 			score -= 10 * queued
 			reasons = append(reasons, "queued_penalty")
 		}
-		scores = append(scores, NodeScore{Node: node, Score: score, Reasons: reasons})
+		evaluation.Eligible = append(evaluation.Eligible, NodeScore{Node: node, Score: score, Reasons: reasons})
 	}
-	sort.SliceStable(scores, func(i, j int) bool {
-		if scores[i].Score != scores[j].Score {
-			return scores[i].Score > scores[j].Score
+	sort.SliceStable(evaluation.Eligible, func(i, j int) bool {
+		if evaluation.Eligible[i].Score != evaluation.Eligible[j].Score {
+			return evaluation.Eligible[i].Score > evaluation.Eligible[j].Score
 		}
-		return scores[i].Node.NodeID < scores[j].Node.NodeID
+		return evaluation.Eligible[i].Node.NodeID < evaluation.Eligible[j].Node.NodeID
 	})
-	return scores
+	return evaluation
+}
+
+// ScoreNodes returns the eligible nodes from ExplainPlacement, ranked by score.
+func ScoreNodes(nodes []cluster.Node, req PlacementRequest) []NodeScore {
+	return ExplainPlacement(nodes, req).Eligible
 }
 
 // SelectNode returns the highest-scoring eligible node, if any.
@@ -105,46 +138,46 @@ func SelectNode(nodes []cluster.Node, req PlacementRequest) (NodeScore, bool) {
 	return scores[0], true
 }
 
-func filterNodeCapacity(node cluster.Node, req PlacementRequest) ([]telemetry.GPUDevice, bool) {
+func filterNodeCapacity(node cluster.Node, req PlacementRequest) ([]telemetry.GPUDevice, NodeRejectionCode) {
 	if req.VRAMRequiredMB <= 0 {
 		if len(node.GPUs) > 0 && !isAutoSpec(req.GPU) {
 			resolved, err := telemetry.ResolveGPUs(node.GPUs, req.GPU)
 			if err != nil {
-				return nil, false
+				return nil, NodeRejectionGPUSelectorUnavailable
 			}
-			return resolved, true
+			return resolved, ""
 		}
-		return node.GPUs, true
+		return node.GPUs, ""
 	}
 	if len(node.GPUs) > 0 {
 		resolved, err := telemetry.ResolveGPUs(node.GPUs, req.GPU)
 		if err != nil {
-			return nil, false
+			return nil, NodeRejectionGPUSelectorUnavailable
 		}
 		if isAutoSpec(req.GPU) {
 			for _, g := range resolved {
 				if g.VRAMTotalMB >= req.VRAMRequiredMB {
-					return resolved, true
+					return resolved, ""
 				}
 			}
-			return nil, false
+			return nil, NodeRejectionInsufficientTotalVRAM
 		}
 		var total int64
 		for _, g := range resolved {
 			total += g.VRAMTotalMB
 		}
 		if total < req.VRAMRequiredMB {
-			return nil, false
+			return nil, NodeRejectionInsufficientTotalVRAM
 		}
-		return resolved, true
+		return resolved, ""
 	}
 	if !isAutoSpec(req.GPU) {
-		return nil, false
+		return nil, NodeRejectionGPUSelectorUnavailable
 	}
 	if node.VRAMTotalMB < req.VRAMRequiredMB {
-		return nil, false
+		return nil, NodeRejectionInsufficientTotalVRAM
 	}
-	return nil, true
+	return nil, ""
 }
 
 func nodeFits(req PlacementRequest, node cluster.Node, resolved []telemetry.GPUDevice) bool {

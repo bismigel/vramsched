@@ -74,6 +74,8 @@ Validates YAML, reports per-GPU VRAM (when available), checks `MemAvailable`, ve
 
 Flag: `--config PATH` (default `config.example.yaml`). Exits 1 when any check fails.
 
+For Open WebUI reachability, remember that `localhost` inside a container refers to the container itself, not the host. Prefer a shared Docker network DNS name, or `host.docker.internal` with Linux `--add-host=host.docker.internal:host-gateway` (Compose `extra_hosts`) when appropriate, and use a reachable, allowed listener. For example, `docker exec open-webui getent hosts host.docker.internal` can check name resolution, but depends on the image and installed tools.
+
 ## `status`
 
 Fetches `GET /status` and pretty-prints JSON. Flags:

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -93,6 +94,7 @@ type AdmissionRequest struct {
 	// after capacity is confirmed, so the caller can transition its model to
 	// Starting before another admission can observe stale telemetry.
 	OnAdmitted func(resolvedGPU string) error
+	idleJob    bool
 }
 
 // Evictor implements manager.Admitter by sleeping/stopping LRU active models
@@ -433,11 +435,49 @@ func (e *Evictor) EnsureFreeForGPU(ctx context.Context, gpu string, vramMB, host
 	})
 }
 
+// AdmitIdleJob admits work for one explicitly selected GPU without evicting,
+// demoting, or waiting for models to make room. It is intentionally separate
+// from ordinary model and lease admission.
+func (e *Evictor) AdmitIdleJob(ctx context.Context, req AdmissionRequest) (string, error) {
+	if req.VRAMMB <= 0 {
+		return "", errors.New("scheduler: idle job requires positive VRAMMB")
+	}
+	if req.HostRAMMB < 0 {
+		return "", errors.New("scheduler: idle job requires nonnegative HostRAMMB")
+	}
+	if e.safetyMarginMB < 0 {
+		return "", errors.New("scheduler: idle job requires nonnegative VRAM safety margin")
+	}
+	if req.VRAMMB > math.MaxInt64-e.safetyMarginMB {
+		return "", errors.New("scheduler: idle job VRAM request plus safety margin overflows int64")
+	}
+	if e.ramBufferMB < 0 {
+		return "", errors.New("scheduler: idle job requires nonnegative host RAM buffer")
+	}
+	if req.HostRAMMB > 0 && req.HostRAMMB > math.MaxInt64-e.ramBufferMB {
+		return "", errors.New("scheduler: idle job host RAM request plus buffer overflows int64")
+	}
+	gpuIndex, err := strconv.Atoi(req.GPU)
+	if err != nil || gpuIndex < 0 || strconv.Itoa(gpuIndex) != req.GPU {
+		return "", errors.New("scheduler: idle job GPU must be a canonical nonnegative integer index")
+	}
+	if req.OnAdmitted == nil {
+		return "", errors.New("scheduler: idle job requires OnAdmitted callback")
+	}
+	req.Priority = manager.PriorityBatch
+	req.Warm = false
+	req.idleJob = true
+	return e.Admit(ctx, req)
+}
+
 // Admit performs per-GPU serialized admission with cross-model priority
 // ordering, pending Starting VRAM accounting, fail-fast on permanent capacity
 // shortages, anti-thrash cooldown, and bounded post-eviction release waits.
 func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, error) {
 	if e.collector == nil {
+		if req.idleJob {
+			return "", errors.New("scheduler: no telemetry collector configured for idle job")
+		}
 		if e.requireTelemetry {
 			return "", errors.New("scheduler: no telemetry collector configured")
 		}
@@ -451,7 +491,7 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 
 	snap, err := e.collect(ctx)
 	if err != nil {
-		if e.requireTelemetry {
+		if req.idleJob || e.requireTelemetry {
 			return "", fmt.Errorf("scheduler: telemetry unavailable: %w", err)
 		}
 		e.logger.Debug("telemetry unavailable; skipping VRAM admission", "error", err)
@@ -461,6 +501,11 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 			}
 		}
 		return "", nil
+	}
+	if req.idleJob {
+		if err := idleJobSnapshotError(snap); err != nil {
+			return "", err
+		}
 	}
 	if !snap.GPUAvailable || snap.VRAMTotalMB <= 0 {
 		if e.requireTelemetry {
@@ -476,6 +521,9 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 
 	initial, err := resolveTargets(snap, req.GPU)
 	if err != nil {
+		if req.idleJob {
+			return "", fmt.Errorf("scheduler: idle job GPU telemetry unavailable: %w", err)
+		}
 		return "", fmt.Errorf("%w: %v", ErrInsufficientVRAM, err)
 	}
 	releaseQueue, err := e.queue.acquire(ctx, []string{initial.key}, req.Priority, req.Warm)
@@ -494,7 +542,7 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 		}
 		snap, err = e.collect(ctx)
 		if err != nil {
-			if e.requireTelemetry {
+			if req.idleJob || e.requireTelemetry {
 				return "", fmt.Errorf("scheduler: telemetry unavailable: %w", err)
 			}
 			if req.OnAdmitted != nil {
@@ -503,6 +551,11 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 				}
 			}
 			return "", nil
+		}
+		if req.idleJob {
+			if err := idleJobSnapshotError(snap); err != nil {
+				return "", err
+			}
 		}
 		if !snap.GPUAvailable || snap.VRAMTotalMB <= 0 {
 			if e.requireTelemetry {
@@ -527,11 +580,23 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 		} else {
 			ti, err = resolveTargets(snap, req.GPU)
 			if err != nil {
+				if req.idleJob {
+					return "", fmt.Errorf("scheduler: idle job GPU telemetry unavailable: %w", err)
+				}
 				return "", fmt.Errorf("%w: %v", ErrInsufficientVRAM, err)
 			}
 		}
 
-		if err := e.ensureHostRAM(ctx, req, snap, ti); err != nil {
+		if req.idleJob {
+			if req.HostRAMMB > 0 {
+				if snap.MemTotalMB <= 0 {
+					return "", errors.New("scheduler: idle job host RAM telemetry unavailable")
+				}
+				if snap.MemAvailableMB < req.HostRAMMB+e.ramBufferMB {
+					return "", e.ramCapacityError(req, snap, ti)
+				}
+			}
+		} else if err := e.ensureHostRAM(ctx, req, snap, ti); err != nil {
 			return "", err
 		}
 
@@ -546,6 +611,9 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 				}
 			}
 			return ti.label, nil
+		}
+		if req.idleJob {
+			return "", e.vramCapacityError(snap, ti, req, need, available)
 		}
 		if need > ti.totalMB {
 			return "", e.vramCapacityError(snap, ti, req, need, available)
@@ -618,6 +686,16 @@ func (e *Evictor) Admit(ctx context.Context, req AdmissionRequest) (string, erro
 			}
 		}
 	}
+}
+
+func idleJobSnapshotError(snap telemetry.Snapshot) error {
+	if !snap.GPUAvailable || snap.VRAMTotalMB <= 0 {
+		return errors.New("scheduler: idle job GPU telemetry unavailable")
+	}
+	if len(snap.GPUs) == 0 {
+		return errors.New("scheduler: idle job requires per-GPU telemetry")
+	}
+	return nil
 }
 
 type targetInfo struct {

@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -207,5 +208,348 @@ func TestScoreNodesRequireModelOptimisticAndGPUName(t *testing.T) {
 	})
 	if len(scores) != 1 || scores[0].Node.NodeID != "node-a" {
 		t.Fatalf("name:A4500 scores = %+v, want only node-a", scores)
+	}
+}
+
+func checkPlacementEntryPoints(t *testing.T, nodes []cluster.Node, req PlacementRequest) PlacementEvaluation {
+	t.Helper()
+	evaluation := ExplainPlacement(nodes, req)
+	if scores := ScoreNodes(nodes, req); !reflect.DeepEqual(scores, evaluation.Eligible) {
+		t.Fatalf("ScoreNodes = %+v, ExplainPlacement eligible = %+v", scores, evaluation.Eligible)
+	}
+	selected, ok := SelectNode(nodes, req)
+	if len(evaluation.Eligible) == 0 {
+		if ok {
+			t.Fatalf("SelectNode selected %+v with no eligible nodes", selected)
+		}
+		return evaluation
+	}
+	if !ok || !reflect.DeepEqual(selected, evaluation.Eligible[0]) {
+		t.Fatalf("SelectNode = %+v, %v; want first eligible %+v", selected, ok, evaluation.Eligible[0])
+	}
+	return evaluation
+}
+
+func TestExplainPlacementRejectionCodesAndPrecedence(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	baseNode := func(id string) cluster.Node {
+		return cluster.Node{
+			NodeID: id, GPUVendor: "nvidia", GPUAvailable: true,
+			VRAMTotalMB: 24576, VRAMFreeMB: 24576,
+			Labels:        map[string]string{"gpu.vendor": "nvidia"},
+			Models:        map[string]string{"m": string(driver.StateActive)},
+			LastHeartbeat: now,
+		}
+	}
+	baseReq := PlacementRequest{
+		ModelID: "m", NodeSelector: map[string]string{"gpu.vendor": "nvidia"},
+		GPU: "auto", VRAMRequiredMB: 1024, MaxHeartbeatAge: 30 * time.Second,
+		Now: now, RequireModel: true,
+	}
+
+	tests := []struct {
+		name string
+		node cluster.Node
+		req  PlacementRequest
+		want NodeRejectionCode
+	}{
+		{
+			name: "stale heartbeat wins over all later filters",
+			node: func() cluster.Node {
+				n := baseNode("stale")
+				n.LastHeartbeat = now.Add(-time.Minute)
+				n.Labels = map[string]string{"gpu.vendor": "amd"}
+				n.Models = nil
+				return n
+			}(),
+			req: func() PlacementRequest {
+				r := baseReq
+				r.GPU = "name:missing"
+				return r
+			}(),
+			want: NodeRejectionStaleHeartbeat,
+		},
+		{
+			name: "selector mismatch wins over model and GPU filters",
+			node: func() cluster.Node {
+				n := baseNode("selector")
+				n.Labels = map[string]string{"gpu.vendor": "amd"}
+				n.Models = nil
+				return n
+			}(),
+			req: func() PlacementRequest {
+				r := baseReq
+				r.GPU = "name:missing"
+				return r
+			}(),
+			want: NodeRejectionSelectorMismatch,
+		},
+		{
+			name: "required model missing wins over GPU filter",
+			node: func() cluster.Node {
+				n := baseNode("model")
+				n.Models = nil
+				n.GPUs = []telemetry.GPUDevice{{Index: 0, Name: "other", VRAMTotalMB: 1}}
+				return n
+			}(),
+			req: func() PlacementRequest {
+				r := baseReq
+				r.GPU = "name:A4500"
+				return r
+			}(),
+			want: NodeRejectionRequiredModelMissing,
+		},
+		{
+			name: "GPU resolution failure",
+			node: func() cluster.Node {
+				n := baseNode("gpu-resolution")
+				n.GPUs = []telemetry.GPUDevice{{Index: 0, Name: "other", VRAMTotalMB: 8192}}
+				return n
+			}(),
+			req: func() PlacementRequest {
+				r := baseReq
+				r.GPU = "name:A4500"
+				return r
+			}(),
+			want: NodeRejectionGPUSelectorUnavailable,
+		},
+		{
+			name: "explicit GPU without telemetry",
+			node: func() cluster.Node {
+				n := baseNode("gpu-telemetry")
+				n.GPUs = nil
+				return n
+			}(),
+			req: func() PlacementRequest {
+				r := baseReq
+				r.GPU = "0"
+				return r
+			}(),
+			want: NodeRejectionGPUSelectorUnavailable,
+		},
+		{
+			name: "auto does not aggregate per GPU capacity",
+			node: func() cluster.Node {
+				n := baseNode("auto-capacity")
+				n.GPUs = []telemetry.GPUDevice{
+					{Index: 0, Name: "A4500", VRAMTotalMB: 8192},
+					{Index: 1, Name: "A4500", VRAMTotalMB: 8192},
+				}
+				return n
+			}(),
+			req: func() PlacementRequest {
+				r := baseReq
+				r.VRAMRequiredMB = 12288
+				return r
+			}(),
+			want: NodeRejectionInsufficientTotalVRAM,
+		},
+		{
+			name: "explicit multi GPU aggregate is insufficient",
+			node: func() cluster.Node {
+				n := baseNode("explicit-capacity")
+				n.GPUs = []telemetry.GPUDevice{
+					{Index: 0, Name: "A4500", VRAMTotalMB: 8192},
+					{Index: 1, Name: "A4500", VRAMTotalMB: 8192},
+				}
+				return n
+			}(),
+			req: func() PlacementRequest {
+				r := baseReq
+				r.GPU = "0,1"
+				r.VRAMRequiredMB = 16385
+				return r
+			}(),
+			want: NodeRejectionInsufficientTotalVRAM,
+		},
+		{
+			name: "host aggregate capacity is insufficient",
+			node: func() cluster.Node {
+				n := baseNode("host-capacity")
+				n.GPUs = nil
+				n.VRAMTotalMB = 8192
+				return n
+			}(),
+			req: func() PlacementRequest {
+				r := baseReq
+				r.VRAMRequiredMB = 12288
+				return r
+			}(),
+			want: NodeRejectionInsufficientTotalVRAM,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			evaluation := checkPlacementEntryPoints(t, []cluster.Node{tt.node}, tt.req)
+			if len(evaluation.Eligible) != 0 {
+				t.Fatalf("eligible = %+v, want none", evaluation.Eligible)
+			}
+			if len(evaluation.Rejected) != 1 || evaluation.Rejected[0].NodeID != tt.node.NodeID || evaluation.Rejected[0].Code != tt.want {
+				t.Fatalf("rejected = %+v, want %s %s", evaluation.Rejected, tt.node.NodeID, tt.want)
+			}
+		})
+	}
+}
+
+func TestExplainPlacementRejectsInInputOrder(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	nodes := []cluster.Node{
+		{NodeID: "z-stale", LastHeartbeat: now.Add(-time.Minute)},
+		{NodeID: "a-selector", Labels: map[string]string{"gpu.vendor": "amd"}, LastHeartbeat: now},
+		{NodeID: "m-model", Labels: map[string]string{"gpu.vendor": "nvidia"}, LastHeartbeat: now},
+		{NodeID: "b-gpu", Labels: map[string]string{"gpu.vendor": "nvidia"}, Models: map[string]string{"m": string(driver.StateUnloaded)}, GPUs: []telemetry.GPUDevice{{Index: 0, Name: "other", VRAMTotalMB: 8192}}, LastHeartbeat: now},
+		{NodeID: "c-vram", Labels: map[string]string{"gpu.vendor": "nvidia"}, Models: map[string]string{"m": string(driver.StateUnloaded)}, GPUs: []telemetry.GPUDevice{{Index: 0, Name: "A4500", VRAMTotalMB: 1}}, LastHeartbeat: now},
+	}
+	evaluation := checkPlacementEntryPoints(t, nodes, PlacementRequest{
+		ModelID: "m", NodeSelector: map[string]string{"gpu.vendor": "nvidia"},
+		GPU: "name:A4500", VRAMRequiredMB: 1024, MaxHeartbeatAge: 30 * time.Second,
+		Now: now, RequireModel: true,
+	})
+	wantIDs := []string{"z-stale", "a-selector", "m-model", "b-gpu", "c-vram"}
+	wantCodes := []NodeRejectionCode{
+		NodeRejectionStaleHeartbeat, NodeRejectionSelectorMismatch,
+		NodeRejectionRequiredModelMissing, NodeRejectionGPUSelectorUnavailable,
+		NodeRejectionInsufficientTotalVRAM,
+	}
+	if len(evaluation.Rejected) != len(wantIDs) {
+		t.Fatalf("rejected = %+v, want %d entries", evaluation.Rejected, len(wantIDs))
+	}
+	for i := range wantIDs {
+		if evaluation.Rejected[i].NodeID != wantIDs[i] || evaluation.Rejected[i].Code != wantCodes[i] {
+			t.Errorf("rejection %d = %+v, want %s %s", i, evaluation.Rejected[i], wantIDs[i], wantCodes[i])
+		}
+	}
+}
+
+func TestExplainPlacementHeartbeatTTLBoundary(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tt := range []struct {
+		name  string
+		age   time.Duration
+		stale bool
+	}{
+		{name: "exact TTL is eligible", age: 30 * time.Second},
+		{name: "just over TTL is stale", age: 30*time.Second + time.Nanosecond, stale: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			node := cluster.Node{NodeID: "ttl", LastHeartbeat: now.Add(-tt.age)}
+			evaluation := checkPlacementEntryPoints(t, []cluster.Node{node}, PlacementRequest{
+				MaxHeartbeatAge: 30 * time.Second, Now: now,
+			})
+			if tt.stale && (len(evaluation.Rejected) != 1 || evaluation.Rejected[0].Code != NodeRejectionStaleHeartbeat) {
+				t.Fatalf("evaluation = %+v, want stale rejection", evaluation)
+			}
+			if !tt.stale && (len(evaluation.Eligible) != 1 || len(evaluation.Rejected) != 0) {
+				t.Fatalf("evaluation = %+v, want eligible node", evaluation)
+			}
+		})
+	}
+}
+
+func TestExplainPlacementNonPositiveVRAMLegacyCases(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	withGPU := cluster.Node{
+		NodeID: "gpu", LastHeartbeat: now,
+		GPUs: []telemetry.GPUDevice{{Index: 0, Name: "A4500", VRAMTotalMB: 8192, VRAMFreeMB: 8192}},
+	}
+	withoutGPU := cluster.Node{NodeID: "host", LastHeartbeat: now}
+	tests := []struct {
+		name string
+		node cluster.Node
+		gpu  string
+		vram int64
+		code NodeRejectionCode
+	}{
+		{name: "zero with matching explicit GPU", node: withGPU, gpu: "name:A4500", vram: 0},
+		{name: "negative with matching explicit GPU", node: withGPU, gpu: "name:A4500", vram: -1},
+		{name: "zero with missing explicit GPU", node: withGPU, gpu: "name:missing", vram: 0, code: NodeRejectionGPUSelectorUnavailable},
+		{name: "negative with missing explicit GPU", node: withGPU, gpu: "name:missing", vram: -1, code: NodeRejectionGPUSelectorUnavailable},
+		{name: "zero explicit GPU without telemetry remains legacy eligible", node: withoutGPU, gpu: "0", vram: 0},
+		{name: "negative explicit GPU without telemetry remains legacy eligible", node: withoutGPU, gpu: "0", vram: -1},
+		{name: "zero auto without capacity remains eligible", node: withoutGPU, gpu: "auto", vram: 0},
+		{name: "negative auto without capacity remains eligible", node: withoutGPU, gpu: "auto", vram: -1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			evaluation := checkPlacementEntryPoints(t, []cluster.Node{tt.node}, PlacementRequest{
+				GPU: tt.gpu, VRAMRequiredMB: tt.vram, Now: now,
+			})
+			if tt.code == "" {
+				if len(evaluation.Eligible) != 1 || len(evaluation.Rejected) != 0 {
+					t.Fatalf("evaluation = %+v, want legacy eligible node", evaluation)
+				}
+				return
+			}
+			if len(evaluation.Eligible) != 0 || len(evaluation.Rejected) != 1 || evaluation.Rejected[0].Code != tt.code {
+				t.Fatalf("evaluation = %+v, want %s", evaluation, tt.code)
+			}
+		})
+	}
+}
+
+func TestExplainPlacementAutoAndExplicitGPUCapacity(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	node := cluster.Node{
+		NodeID: "multi", LastHeartbeat: now,
+		Models: map[string]string{"m": string(driver.StateUnloaded)},
+		GPUs: []telemetry.GPUDevice{
+			{Index: 0, Name: "A4500", VRAMTotalMB: 8192, VRAMFreeMB: 8192},
+			{Index: 1, Name: "A4500", VRAMTotalMB: 8192, VRAMFreeMB: 8192},
+		},
+	}
+	for _, tt := range []struct {
+		name string
+		gpu  string
+		vram int64
+		code NodeRejectionCode
+	}{
+		{name: "auto requires one GPU to fit", gpu: "auto", vram: 12288, code: NodeRejectionInsufficientTotalVRAM},
+		{name: "explicit multi GPU uses aggregate", gpu: "0,1", vram: 12288},
+		{name: "explicit multi GPU rejects excess aggregate", gpu: "0,1", vram: 16385, code: NodeRejectionInsufficientTotalVRAM},
+		{name: "explicit single GPU rejects excess", gpu: "0", vram: 12288, code: NodeRejectionInsufficientTotalVRAM},
+		{name: "auto single GPU capacity is eligible", gpu: "auto", vram: 8192},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			evaluation := checkPlacementEntryPoints(t, []cluster.Node{node}, PlacementRequest{
+				ModelID: "m", RequireModel: true, GPU: tt.gpu, VRAMRequiredMB: tt.vram, Now: now,
+			})
+			if tt.code == "" {
+				if len(evaluation.Eligible) != 1 || len(evaluation.Rejected) != 0 {
+					t.Fatalf("evaluation = %+v, want eligible node", evaluation)
+				}
+				return
+			}
+			if len(evaluation.Eligible) != 0 || len(evaluation.Rejected) != 1 || evaluation.Rejected[0].Code != tt.code {
+				t.Fatalf("evaluation = %+v, want %s", evaluation, tt.code)
+			}
+		})
+	}
+}
+
+func TestExplainPlacementTiesAndScoringSignals(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tieNodes := []cluster.Node{
+		{NodeID: "z-node", VRAMTotalMB: 1024, VRAMFreeMB: 1024, Models: map[string]string{"m": string(driver.StateUnloaded)}, LastHeartbeat: now},
+		{NodeID: "a-node", VRAMTotalMB: 1024, VRAMFreeMB: 1024, Models: map[string]string{"m": string(driver.StateUnloaded)}, LastHeartbeat: now},
+	}
+	evaluation := checkPlacementEntryPoints(t, tieNodes, PlacementRequest{ModelID: "m", RequireModel: true, Now: now})
+	if len(evaluation.Eligible) != 2 || evaluation.Eligible[0].Node.NodeID != "a-node" || evaluation.Eligible[1].Node.NodeID != "z-node" {
+		t.Fatalf("eligible = %+v, want node ID tie break", evaluation.Eligible)
+	}
+
+	active := cluster.Node{
+		NodeID: "active-low-free", VRAMTotalMB: 24576, VRAMFreeMB: 4096, ReservedVRAMMB: 1024,
+		Models: map[string]string{"m": string(driver.StateActive)}, Queued: map[string]int{"m": 2}, LastHeartbeat: now,
+	}
+	evaluation = checkPlacementEntryPoints(t, []cluster.Node{active}, PlacementRequest{
+		ModelID: "m", RequireModel: true, VRAMRequiredMB: 16384, SafetyMarginMB: 512,
+		OptimisticInFlight: map[string]int{"active-low-free": 1}, Now: now,
+	})
+	if len(evaluation.Eligible) != 1 || evaluation.Eligible[0].Score != 70 {
+		t.Fatalf("eligible = %+v, want active low-free node with score 70", evaluation.Eligible)
+	}
+	wantReasons := []string{"active:+100", "queued_penalty"}
+	if !reflect.DeepEqual(evaluation.Eligible[0].Reasons, wantReasons) {
+		t.Fatalf("reasons = %+v, want %+v", evaluation.Eligible[0].Reasons, wantReasons)
 	}
 }

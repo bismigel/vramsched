@@ -4,13 +4,17 @@ package doctor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bismigel/vramsched/internal/config"
@@ -31,6 +35,7 @@ type Check struct {
 	Name   string `json:"name"`
 	Status Status `json:"status"`
 	Detail string `json:"detail"`
+	Hint   string `json:"hint,omitempty"`
 }
 
 // Report is the ordered set of doctor checks.
@@ -52,6 +57,40 @@ func (r Report) Failed() bool {
 func (r Report) Print(w io.Writer) {
 	for _, c := range r.Checks {
 		fmt.Fprintf(w, "[%s] %s: %s\n", c.Status, c.Name, c.Detail)
+		if c.Hint != "" {
+			fmt.Fprintf(w, "  Next: %s\n", c.Hint)
+		}
+	}
+}
+
+func listenHint(addr string, err error) string {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		_, portText, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil {
+			return ""
+		}
+		port, atoiErr := strconv.Atoi(portText)
+		if atoiErr != nil || port < 1 || port > 65535 {
+			return ""
+		}
+		return fmt.Sprintf("Run ss -ltnp 'sport = :%d' to see what is listening; choose a different server.listen_addr if needed.", port)
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return "Choose an unprivileged listen port such as 8080 or check the service account's bind permissions."
+	}
+	return ""
+}
+
+func gpuHint(mode string) string {
+	switch mode {
+	case "nvidia":
+		return "Run nvidia-smi -L as the vramsched service user; check GPU device access in the service or container."
+	case "amd":
+		return "Run ls -l /dev/kfd /dev/dri as the vramsched service user; check device access and group membership."
+	case "auto":
+		return "Try nvidia-smi -L (NVIDIA) or ls -l /dev/kfd /dev/dri (AMD) as the vramsched service user."
+	default:
+		return ""
 	}
 }
 
@@ -88,6 +127,9 @@ func Run(ctx context.Context, configPath string) Report {
 			status = StatusWarn
 		}
 		add("gpu", status, "telemetry error: %v", collectErr)
+		if cfg.Telemetry.GPU != "auto" {
+			checks[len(checks)-1].Hint = gpuHint(cfg.Telemetry.GPU)
+		}
 	case snap.GPUAvailable:
 		if len(snap.GPUs) > 0 {
 			parts := make([]string, 0, len(snap.GPUs))
@@ -105,8 +147,10 @@ func Run(ctx context.Context, configPath string) Report {
 		}
 	case cfg.Telemetry.GPU == "auto" && !cfg.Telemetry.RequireTelemetry:
 		add("gpu", StatusWarn, "no GPU telemetry source detected (nvidia-smi / amd sysfs); set telemetry.gpu or require_telemetry: true on GPU nodes")
+		checks[len(checks)-1].Hint = gpuHint(cfg.Telemetry.GPU)
 	default:
 		add("gpu", StatusFail, "GPU telemetry required but unavailable")
+		checks[len(checks)-1].Hint = gpuHint(cfg.Telemetry.GPU)
 	}
 
 	// Host RAM: always report MemAvailable, never MemFree.
@@ -120,6 +164,7 @@ func Run(ctx context.Context, configPath string) Report {
 	// Listen port availability.
 	if ln, err := net.Listen("tcp", cfg.Server.ListenAddr); err != nil {
 		add("listen_port", StatusFail, "cannot bind %s: %v", cfg.Server.ListenAddr, err)
+		checks[len(checks)-1].Hint = listenHint(cfg.Server.ListenAddr, err)
 	} else {
 		_ = ln.Close()
 		add("listen_port", StatusOK, "%s is free", cfg.Server.ListenAddr)

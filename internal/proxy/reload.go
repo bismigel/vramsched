@@ -24,6 +24,7 @@ type configMaps struct {
 	modelPinned   map[string]bool
 	modelAPIKey   map[string]string
 	modelDefaults map[string]map[string]any
+	routes        map[string]RouteConfig
 }
 
 // ReloadResult is the summary returned by POST /api/v1/admin/reload.
@@ -110,6 +111,7 @@ func configMapsFromOptions(opts Options) *configMaps {
 		modelPinned:   make(map[string]bool, len(opts.ModelPinned)),
 		modelAPIKey:   cloneStringMap(opts.ModelAPIKey),
 		modelDefaults: cloneDefaultParams(opts.ModelDefaultParams),
+		routes:        cloneRoutes(opts.Routes),
 	}
 	for k, v := range opts.ModelVRAM {
 		cm.modelVRAM[k] = v
@@ -134,6 +136,7 @@ func configMapsFromConfig(cfg *config.Config) *configMaps {
 	if cfg == nil {
 		return cm
 	}
+	cm.routes = cloneRoutes(cfg.Routes)
 	for _, mc := range cfg.Models {
 		cm.modelSelector[mc.Name] = cloneStringMap(mc.NodeSelector)
 		cm.modelVRAM[mc.Name] = mc.VramMB

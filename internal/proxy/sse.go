@@ -102,6 +102,9 @@ func acquireErrorInfo(ctx context.Context, err error, model string, maxQueueDept
 
 func sseAcquireErrorInfo(ctx context.Context, err error, model string, maxQueueDepth int) acquireErrInfo {
 	info := acquireErrorInfo(ctx, err, model, maxQueueDepth)
+	if errors.Is(err, manager.ErrModelNotFound) && model != "" {
+		info.Message = "model \"" + model + "\" not found"
+	}
 	if errors.Is(err, manager.ErrQueueFull) {
 		if info.Details == nil {
 			info.Details = map[string]any{}
@@ -109,6 +112,15 @@ func sseAcquireErrorInfo(ctx context.Context, err error, model string, maxQueueD
 		info.Details["retry_after_seconds"] = 5
 	}
 	return info
+}
+
+func upstreamTransportErrorInfo(err error) acquireErrInfo {
+	return acquireErrInfo{
+		Status:  http.StatusBadGateway,
+		Message: "upstream error: " + err.Error(),
+		Type:    "upstream_error",
+		Code:    "bad_gateway",
+	}
 }
 
 func flushResponseWriter(w http.ResponseWriter) {
@@ -252,9 +264,6 @@ func (p *Proxy) handleCommittedSSE(w http.ResponseWriter, r *http.Request, reque
 	if res.err != nil {
 		p.logger.Warn("model acquire failed", "model", canonical, "error", res.err)
 		info := sseAcquireErrorInfo(r.Context(), res.err, canonical, p.maxQueueDepth)
-		if errors.Is(res.err, manager.ErrModelNotFound) {
-			info.Message = "model \"" + canonical + "\" not found"
-		}
 		p.writeSSEError(w, info)
 		return
 	}
@@ -271,23 +280,13 @@ func (p *Proxy) handleCommittedSSE(w http.ResponseWriter, r *http.Request, reque
 	req, err := p.buildSSEUpstreamRequest(r, res.endpoint, cm.modelAPIKey[canonical])
 	if err != nil {
 		p.logger.Warn("upstream sse request error", "endpoint", res.endpoint, "error", err)
-		p.writeSSEError(w, acquireErrInfo{
-			Status:  http.StatusBadGateway,
-			Message: "upstream error: " + err.Error(),
-			Type:    "upstream_error",
-			Code:    "bad_gateway",
-		})
+		p.writeSSEError(w, upstreamTransportErrorInfo(err))
 		return
 	}
 	resp, err := p.transport.RoundTrip(req)
 	if err != nil {
 		p.logger.Warn("upstream sse error", "endpoint", res.endpoint, "path", req.URL.Path, "error", err)
-		p.writeSSEError(w, acquireErrInfo{
-			Status:  http.StatusBadGateway,
-			Message: "upstream error: " + err.Error(),
-			Type:    "upstream_error",
-			Code:    "bad_gateway",
-		})
+		p.writeSSEError(w, upstreamTransportErrorInfo(err))
 		return
 	}
 	if resp.StatusCode != http.StatusOK {

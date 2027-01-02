@@ -76,6 +76,7 @@ type Config struct {
 	Templates     map[string]ModelConfig `yaml:"templates"`
 	Models        []ModelConfig          `yaml:"models"`
 	Modes         map[string]ModeConfig  `yaml:"modes"`
+	Routes        map[string]RouteConfig `yaml:"routes"`
 	// Demo marks an in-memory demo configuration injected by serve --demo.
 	// It is intentionally not representable in YAML; a demo: key is rejected.
 	Demo bool `yaml:"-"`
@@ -745,6 +746,9 @@ func (c *Config) Validate() error {
 		if alias != modeName {
 			identifierOwner[alias] = "mode alias of " + modeName
 		}
+	}
+	if err := c.validateRoutes(identifierOwner); err != nil {
+		return err
 	}
 	return nil
 }

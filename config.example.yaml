@@ -170,3 +170,17 @@ modes:
     options:
       qwen: qwen2.5-7b-instruct
       coder: strata-coder-14b
+
+# Optional client-facing routes. Static targets may opt into route:auto
+# fallback; auto candidates are model or mode identifiers, not other routes.
+# routes:
+#   route:nitro:
+#     target: qwen2.5-7b-instruct
+#     fallback: auto
+#   route:reference:
+#     target: strata-coder-14b
+#     fallback: auto
+#   route:auto:
+#     candidates: [qwen2.5-7b-instruct, strata-coder-14b]
+#     policy: first-available
+#     wake_on_demand: true

@@ -279,6 +279,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, models 
 		ModelAPIKey:           apiKeys,
 		ModelDefaultParams:    defaultParams,
 		Modes:                 modeDefs,
+		Routes:                cfg.Routes,
 		ModeStateFile:         cfg.Scheduler.ModeStateFile,
 		SafetyMarginMB:        cfg.Scheduler.SafetyMarginMB,
 		MaxJSONBodyBytes:      cfg.Server.MaxJSONBodyMB << 20,

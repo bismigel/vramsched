@@ -180,6 +180,17 @@ func runServe(args []string) error {
 	signal.Notify(sighup, syscall.SIGHUP)
 	defer signal.Stop(sighup)
 	go handleSIGHUPReloads(ctx, sighup, application, logger)
+	if configWatchEnabled(cfg, *configPath) {
+		go watchConfig(
+			ctx,
+			*configPath,
+			application,
+			logger,
+			cfg.Server.ConfigWatchInterval.Duration(),
+			500*time.Millisecond,
+			5*time.Second,
+		)
+	}
 	application.Start(ctx)
 
 	srv := &http.Server{
@@ -246,27 +257,33 @@ func handleSIGHUPReloads(ctx context.Context, ch <-chan os.Signal, r reloader, l
 		case <-ctx.Done():
 			return
 		case <-ch:
-			res, err := r.Reload(context.Background())
-			if err != nil {
-				var conflicts *app.ErrReloadConflicts
-				if errors.As(err, &conflicts) {
-					logger.Warn("config reload rejected", "error", err, "conflicts", conflicts.Conflicts)
-				} else {
-					logger.Warn("config reload rejected", "error", err)
-				}
-				continue
-			}
-			if res == nil {
-				res = &app.ReloadResult{Reloaded: true}
-			}
-			logger.Info("config reloaded",
-				"added", res.Added,
-				"removed", res.Removed,
-				"updated", res.Updated,
-				"unchanged", res.Unchanged,
-			)
+			reloadAndLog(r, logger)
 		}
 	}
+}
+
+// reloadAndLog invokes the existing reload path and gives SIGHUP and the
+// config-file watcher identical success and rejection logging.
+func reloadAndLog(r reloader, logger *slog.Logger) {
+	res, err := r.Reload(context.Background())
+	if err != nil {
+		var conflicts *app.ErrReloadConflicts
+		if errors.As(err, &conflicts) {
+			logger.Warn("config reload rejected", "error", err, "conflicts", conflicts.Conflicts)
+		} else {
+			logger.Warn("config reload rejected", "error", err)
+		}
+		return
+	}
+	if res == nil {
+		res = &app.ReloadResult{Reloaded: true}
+	}
+	logger.Info("config reloaded",
+		"added", res.Added,
+		"removed", res.Removed,
+		"updated", res.Updated,
+		"unchanged", res.Unchanged,
+	)
 }
 
 func versionString() string {

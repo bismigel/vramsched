@@ -124,6 +124,8 @@ type ServerConfig struct {
 	MaxJSONBodyMB          int64      `yaml:"max_json_body_mb"`
 	MaxMultipartBodyMB     int64      `yaml:"max_multipart_body_mb"`
 	SSEKeepaliveInterval   Duration   `yaml:"sse_keepalive_interval"`
+	ConfigWatch            bool       `yaml:"config_watch"`
+	ConfigWatchInterval    Duration   `yaml:"config_watch_interval"`
 	HideInactiveModeModels bool       `yaml:"hide_inactive_mode_models"`
 	Auth                   AuthConfig `yaml:"auth"`
 }
@@ -380,6 +382,9 @@ func (c *Config) applyDefaults() {
 	if !c.Server.SSEKeepaliveInterval.IsSet() {
 		c.Server.SSEKeepaliveInterval = NewDuration(5 * time.Second)
 	}
+	if !c.Server.ConfigWatchInterval.IsSet() {
+		c.Server.ConfigWatchInterval = NewDuration(2 * time.Second)
+	}
 
 	if c.Telemetry.GPU == "" {
 		c.Telemetry.GPU = "auto"
@@ -522,6 +527,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.SSEKeepaliveInterval.Duration() < 0 {
 		return errors.New("server.sse_keepalive_interval must be >= 0")
+	}
+	if c.Server.ConfigWatchInterval.IsSet() && c.Server.ConfigWatchInterval.Duration() < 500*time.Millisecond {
+		return errors.New("server.config_watch_interval must be >= 500ms")
 	}
 	if c.Server.Auth.APIKeysEnv != "" && !envVarNameRe.MatchString(c.Server.Auth.APIKeysEnv) {
 		return fmt.Errorf("server.auth.api_keys_env %q must be an environment variable name (e.g. VRAMSCHED_API_KEYS)", c.Server.Auth.APIKeysEnv)

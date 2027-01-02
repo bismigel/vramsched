@@ -62,6 +62,72 @@ models:
 	}
 }
 
+func TestParseConfigWatch(t *testing.T) {
+	tests := []struct {
+		name         string
+		yaml         string
+		wantEnabled  bool
+		wantInterval time.Duration
+		wantErr      string
+	}{
+		{
+			name:         "absent defaults to disabled and two seconds",
+			yaml:         "server:\n  listen_addr: ':8080'\nmodels:\n  - name: m\n    engine: mock\n",
+			wantInterval: 2 * time.Second,
+		},
+		{
+			name:         "enabled with default interval",
+			yaml:         "server:\n  listen_addr: ':8080'\n  config_watch: true\nmodels:\n  - name: m\n    engine: mock\n",
+			wantEnabled:  true,
+			wantInterval: 2 * time.Second,
+		},
+		{
+			name:    "interval below minimum",
+			yaml:    "server:\n  listen_addr: ':8080'\n  config_watch_interval: '100ms'\nmodels:\n  - name: m\n    engine: mock\n",
+			wantErr: "server.config_watch_interval",
+		},
+		{
+			name:         "minimum interval",
+			yaml:         "server:\n  listen_addr: ':8080'\n  config_watch_interval: '500ms'\nmodels:\n  - name: m\n    engine: mock\n",
+			wantInterval: 500 * time.Millisecond,
+		},
+		{
+			name:         "explicit default interval",
+			yaml:         "server:\n  listen_addr: ':8080'\n  config_watch_interval: '2s'\nmodels:\n  - name: m\n    engine: mock\n",
+			wantInterval: 2 * time.Second,
+		},
+		{
+			name:    "unknown server field still rejected",
+			yaml:    "server:\n  listen_addr: ':8080'\n  config_watch_typo: true\nmodels:\n  - name: m\n    engine: mock\n",
+			wantErr: "field config_watch_typo not found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tt.yaml))
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("Parse succeeded, want error containing %q", tt.wantErr)
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %q, want substring %q", err.Error(), tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if cfg.Server.ConfigWatch != tt.wantEnabled {
+				t.Errorf("config_watch = %t, want %t", cfg.Server.ConfigWatch, tt.wantEnabled)
+			}
+			if got := cfg.Server.ConfigWatchInterval.Duration(); got != tt.wantInterval {
+				t.Errorf("config_watch_interval = %v, want %v", got, tt.wantInterval)
+			}
+		})
+	}
+}
+
 func TestParseRejectsInvalidConfigs(t *testing.T) {
 	tests := []struct {
 		name    string

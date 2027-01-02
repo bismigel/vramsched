@@ -108,6 +108,20 @@ func TestDiffRules(t *testing.T) {
 			},
 		},
 		{
+			name:   "immutable config watch toggle",
+			newMut: func(c *Config) { c.Server.ConfigWatch = true },
+			wantConflicts: []Conflict{
+				{Subject: "server", Reason: "requires restart"},
+			},
+		},
+		{
+			name:   "immutable config watch interval change",
+			newMut: func(c *Config) { c.Server.ConfigWatchInterval = NewDuration(5 * time.Second) },
+			wantConflicts: []Conflict{
+				{Subject: "server", Reason: "requires restart"},
+			},
+		},
+		{
 			name:   "immutable observability change",
 			newMut: func(c *Config) { c.Observability.ServiceName = "other" },
 			wantConflicts: []Conflict{

@@ -8,7 +8,7 @@ Strict YAML: unknown fields, duplicate model names, invalid engine-specific opti
 
 Important top-level sections:
 
-- `server`: listen address, header/shutdown timeouts, `max_json_body_mb` (default 32), `max_multipart_body_mb` (default 256), `sse_keepalive_interval` (default `5s`; `0s` disables SSE keepalives and restores legacy blocking behavior), `hide_inactive_mode_models` (default `false`; when true, `/v1/models` omits inactive mode option models and their aliases and public mode objects expose only the active option), optional env-name `auth` (`api_keys_env`, `admin_token_env`)
+- `server`: listen address, header/shutdown timeouts, `max_json_body_mb` (default 32), `max_multipart_body_mb` (default 256), `sse_keepalive_interval` (default `5s`; `0s` disables SSE keepalives and restores legacy blocking behavior), `config_watch` (default `false`), `config_watch_interval` (default `2s`; explicit values must be at least `500ms`), `hide_inactive_mode_models` (default `false`; when true, `/v1/models` omits inactive mode option models and their aliases and public mode objects expose only the active option), optional env-name `auth` (`api_keys_env`, `admin_token_env`)
 - `observability`: service name, OTLP endpoint/headers, Prometheus metrics path
 - `telemetry`: `gpu: auto|nvidia|amd|none`, `nvidia_smi_path`, `amd_gpu_sysfs_root`, `meminfo_path`, `cache_ttl` (default 250ms; `0s` disables), `require_telemetry`
 - `scheduler`: sweep interval, eviction poll interval, `eviction_release_timeout` (default 15s), safety margin, RAM buffer, lease TTLs, `min_active_duration`, `cancel_orphan_wakes`, `max_queue_depth`, optional `mode_state_file`
@@ -71,6 +71,7 @@ Triggers:
 
 - `SIGHUP` on `vramsched serve` re-reads the startup config path in the background and logs the summary or the named conflicts. SIGHUP never shuts the daemon down.
 - `POST /api/v1/admin/reload` (admin scope) does the same via HTTP and returns the summary or an OpenAI-shaped error.
+- With `server.config_watch: true`, the startup YAML is polled at `server.config_watch_interval` (default `2s`). The watcher hashes the complete file contents, ignores modtime-only changes, and invokes the existing reload path once after a debounced content change. It does not reload at startup, and it never replaces the running config after a failed reload; a later content change retries. Read failures are logged on state transitions, and cancellation stops the watcher without shutting down the daemon.
 
 ```bash
 # Reload via HTTP (admin token required when server.auth.admin_token_env is set)
@@ -90,7 +91,7 @@ Success response:
 What applies live vs. what rejects with 409:
 
 - **Reloadable sections**: `models`, `modes`, `templates`.
-- **Immutable sections**: `server`, `observability`, `telemetry`, `scheduler`, `cluster`. A semantic change returns 409 naming the section (`strict reload requires restart`); restart vramsched to apply.
+- **Immutable sections**: `server`, `observability`, `telemetry`, `scheduler`, `cluster`. A semantic change returns 409 naming the section (`strict reload requires restart`); restart vramsched to apply. In particular, changing `server.config_watch` or `server.config_watch_interval` requires a restart; hot reload cannot toggle the watch.
 - **Per-model hard fields**: `engine`, `endpoint`, `command`, `env`, `args`, `gpu`, `vram_mb`, `host_ram_mb`, `pinned`, `node_selector`, `health_path`, `startup_timeout`, `shutdown_timeout`, `reload_on_unknown_sleep`, `mock.*`, `k8s_pod.*`. These may change only while the model is `Unloaded` with `in_flight=0` and `queued=0`; otherwise the reload is rejected with 409 naming model, field, and state.
 - **Per-model soft fields**: `aliases`, `upstream_model`, `default_params`, `idle_ttl`, `sleep_l2_ttl`, `warmup`, `api_key_env`. These apply live and atomically.
 - **Additions**: new drivers are built and validated before any mutation; a build/validation failure rejects the whole reload (409) and closes any pre-built drivers.

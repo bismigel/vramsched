@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 )
 
 // Conflict describes one reason a reload cannot be applied atomically.
@@ -89,6 +90,7 @@ func Diff(old, new *Config, live func(modelID string) (state string, inFlight in
 
 	// Models referenced by any option of the NEW modes map cannot be removed.
 	referencedBy := make(map[string]string)
+	routeReferencedBy := make(map[string]string)
 	modeNames := make([]string, 0, len(new.Modes))
 	for name := range new.Modes {
 		modeNames = append(modeNames, name)
@@ -105,6 +107,31 @@ func Diff(old, new *Config, live func(modelID string) (state string, inFlight in
 			modelID := mc.Options[opt]
 			if _, exists := referencedBy[modelID]; !exists {
 				referencedBy[modelID] = modeName
+			}
+		}
+	}
+	// Resolve each NEW route identifier against both configs so the route
+	// still protects a model whose definition is being removed. Sort names so
+	// conflict reporting is deterministic.
+	routeNames := make([]string, 0, len(new.Routes))
+	for name := range new.Routes {
+		routeNames = append(routeNames, name)
+	}
+	sort.Strings(routeNames)
+	for _, routeName := range routeNames {
+		route := new.Routes[routeName]
+		identifiers := make([]string, 0, len(route.Candidates)+1)
+		if strings.TrimSpace(route.Target) != "" {
+			identifiers = append(identifiers, strings.TrimSpace(route.Target))
+		}
+		for _, candidate := range route.Candidates {
+			identifiers = append(identifiers, strings.TrimSpace(candidate))
+		}
+		for _, identifier := range identifiers {
+			for _, modelID := range append(old.routeReferenceModels(identifier), new.routeReferenceModels(identifier)...) {
+				if _, exists := routeReferencedBy[modelID]; !exists {
+					routeReferencedBy[modelID] = routeName
+				}
 			}
 		}
 	}
@@ -176,7 +203,14 @@ func Diff(old, new *Config, live func(modelID string) (state string, inFlight in
 				Reason:  fmt.Sprintf("model is referenced by mode %q", modeName),
 			})
 		}
-		if !busy && referencedBy[om.Name] == "" {
+		if routeName, referenced := routeReferencedBy[om.Name]; referenced {
+			conflicts = append(conflicts, Conflict{
+				Subject: om.Name,
+				Field:   "routes",
+				Reason:  fmt.Sprintf("model is referenced by route %q", routeName),
+			})
+		}
+		if !busy && referencedBy[om.Name] == "" && routeReferencedBy[om.Name] == "" {
 			plan.Removed = append(plan.Removed, ModelChange{ID: om.Name, Kind: "remove", Old: om})
 		}
 	}

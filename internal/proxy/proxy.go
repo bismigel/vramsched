@@ -43,6 +43,7 @@ type Options struct {
 	ModelAPIKey            map[string]string // canonical model id -> backend bearer token
 	ModelDefaultParams     map[string]map[string]any
 	Modes                  []ModeDef
+	Routes                 map[string]RouteConfig
 	ModeStateFile          string
 	SafetyMarginMB         int64
 	MaxJSONBodyBytes       int64
@@ -401,6 +402,18 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 		seen[id] = true
 		data = append(data, obj)
 	}
+	routeNames := make([]string, 0, len(cm.routes))
+	for name := range cm.routes {
+		routeNames = append(routeNames, name)
+	}
+	sort.Strings(routeNames)
+	for _, name := range routeNames {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		data = append(data, routeObject(name, cm.routes[name]))
+	}
 	if p.registry != nil {
 		for _, node := range p.registry.List() {
 			for modelID, state := range node.Models {
@@ -431,11 +444,15 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 
 func (p *Proxy) handleModelGet(w http.ResponseWriter, r *http.Request) {
 	requested := r.PathValue("id")
+	cm := p.loadConfigMaps()
+	if obj, ok := routePublicObject(requested, cm); ok {
+		writeJSON(w, http.StatusOK, obj)
+		return
+	}
 	if obj, ok := p.modePublicObject(requested); ok {
 		writeJSON(w, http.StatusOK, obj)
 		return
 	}
-	cm := p.loadConfigMaps()
 	canonical := p.canonicalModelWithMaps(requested, cm)
 	if snap, ok := p.manager.ModelSnapshot(canonical); ok {
 		obj := p.modelObject(canonical, string(snap.State), snap.Pinned, snap.GPU, aliasesFromMaps(cm, canonical))
@@ -506,7 +523,21 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requestedModel := model
 	cm := p.loadConfigMaps()
+	if plan, ok := p.routePlanFor(model, cm); ok {
+		if isMultipart && !plan.fallback && len(plan.candidates) == 1 {
+			model = plan.candidates[0].identifier
+		} else {
+			metricModel = p.handleRoutedModelRequest(w, r, model, stream, plan, cm, pri, holder, isMultipart)
+			if metricModel == "" {
+				// A failed route has no serving canonical model. Keep the
+				// client-facing route as its request-metric label.
+				metricModel = model
+			}
+			return
+		}
+	}
 	canonical, merr := p.resolveRequestModelWithMaps(model, cm)
 	if merr != nil {
 		writeModeAccessError(w, merr)
@@ -519,7 +550,7 @@ func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	defaults := cm.modelDefaults[canonical]
 	if isMultipart {
-		if targetModel != model {
+		if targetModel != requestedModel {
 			newCleanup, rerr := RewriteMultipartModel(r, targetModel)
 			if rerr != nil {
 				writeJSONError(w, http.StatusBadRequest, "rewrite multipart model: "+rerr.Error(), "invalid_request_error")
@@ -631,6 +662,16 @@ func (p *Proxy) snapshotInFlight() map[string]int {
 }
 
 func (p *Proxy) forwardRemote(w http.ResponseWriter, r *http.Request, model string, nodeIDs, endpoints []string) {
+	wrote, err := p.forwardRemoteAttempt(w, r, model, nodeIDs, endpoints)
+	if !wrote {
+		p.writeProxyError(w, err)
+	}
+}
+
+// forwardRemoteAttempt retries remote endpoints without writing a terminal
+// error. The caller decides whether an exhausted attempt may fall through to
+// another route candidate; a started response is always final.
+func (p *Proxy) forwardRemoteAttempt(w http.ResponseWriter, r *http.Request, model string, nodeIDs, endpoints []string) (bool, error) {
 	maxAttempts := len(endpoints)
 	if r.GetBody == nil {
 		maxAttempts = 1 // multipart spooled bodies are not rewindable via GetBody
@@ -651,11 +692,11 @@ func (p *Proxy) forwardRemote(w http.ResponseWriter, r *http.Request, model stri
 		wrote, perr := p.forwardOnce(w, r, endpoints[i], "", false)
 		p.decRemote(nodeIDs[i])
 		if wrote {
-			return
+			return true, nil
 		}
 		lastErr = perr
 	}
-	p.writeProxyError(w, lastErr)
+	return false, lastErr
 }
 
 func (p *Proxy) writeProxyError(w http.ResponseWriter, err error) {

@@ -16,6 +16,7 @@ Important top-level sections:
 - `templates`: reusable partial model definitions referenced by `models[].template` (see below)
 - `models`: per-model `engine`, `vram_mb`, `host_ram_mb`, `idle_ttl`, `sleep_l2_ttl`, `startup_timeout`, `shutdown_timeout`, `health_path`, `node_selector`, `gpu`, `aliases`, `upstream_model`, `api_key_env` (env var name for a backend `Authorization: Bearer` key), `default_params`, `warmup`, `reload_on_unknown_sleep`, `k8s_pod`, driver-specific fields
 - `modes`: switchable mutually exclusive model groups (see [`modes.md`](modes.md))
+- `routes`: optional exact client-facing static and availability-based auto routes (see [`routes.md`](routes.md) and [`plan/auto-routes.md`](plan/auto-routes.md))
 
 ### Strict YAML rules
 
@@ -63,9 +64,13 @@ Merge rules (D18):
 - An unknown template name is an error naming both the model and the template.
 - Engine-specific validation runs on the merged result.
 
+### Routes
+
+Routes are exact model identifiers with either a static target or an ordered candidate list. Static routes may set fallback: auto to try route:auto after the preferred target is unavailable. Auto routes use first-available selection: active candidates with no transition come first, followed by candidates that may need waking, with configured order breaking ties within each group. They may set wake_on_demand: false to skip unloaded models. Failed canonical models are not retried through another alias in the same request. See [the route contract](plan/auto-routes.md) for JSON/SSE behavior, multipart limits, and exhaustion errors.
+
 ### Hot reload
 
-Reloadable config is `models`, `modes`, and `templates`. Hot reload never kills in-flight work: models with `in_flight > 0` or `queued > 0` are never removed or hard-changed, and active streams/leases are untouched.
+Reloadable config is `models`, `modes`, `routes`, and `templates`. Hot reload never kills in-flight work: models with `in_flight > 0` or `queued > 0` are never removed or hard-changed, and active streams/leases are untouched.
 
 Triggers:
 
@@ -95,10 +100,10 @@ What applies live vs. what rejects with 409:
 - **Per-model hard fields**: `engine`, `endpoint`, `command`, `env`, `args`, `gpu`, `vram_mb`, `host_ram_mb`, `pinned`, `node_selector`, `health_path`, `startup_timeout`, `shutdown_timeout`, `reload_on_unknown_sleep`, `mock.*`, `k8s_pod.*`. These may change only while the model is `Unloaded` with `in_flight=0` and `queued=0`; otherwise the reload is rejected with 409 naming model, field, and state.
 - **Per-model soft fields**: `aliases`, `upstream_model`, `default_params`, `idle_ttl`, `sleep_l2_ttl`, `warmup`, `api_key_env`. These apply live and atomically.
 - **Additions**: new drivers are built and validated before any mutation; a build/validation failure rejects the whole reload (409) and closes any pre-built drivers.
-- **Removals**: a model may be removed only when `Unloaded` and unreferenced by the *new* `modes` map.
+- **Removals**: a model may be removed only when `Unloaded` and unreferenced by the *new* `modes` and `routes` maps.
 - **Modes**: the active option must still exist in the new options (otherwise 409: switch to `off` first); a mode mid-switch rejects the reload with 409 (`subject: <mode>, field: switching`); new modes start at their default with no auto-wake; `mode_state_file` selections are preserved when still valid.
 - **Serialization**: reloads are serialized; a concurrent reload attempt returns 409 `reload_in_progress` immediately.
-- Proxy alias/default-param/upstream maps swap via an `atomic.Pointer`; validated plans are applied atomically or rejected whole.
+- Proxy alias/default-param/upstream/route maps swap via an `atomic.Pointer`; validated plans are applied atomically or rejected whole.
 
 Reload errors are OpenAI-shaped `{error:{message,type,code,param,details}}` with HTTP 409. Codes: `reload_in_progress`, `demo_config` (`--demo` has no config file), `reload_unavailable`, `reload_invalid_config` (message includes the parse error), `reload_conflict` (with `details.conflicts`), `reload_driver_error` (names the model).
 

@@ -85,6 +85,7 @@ Kubernetes / k3s: apply [`deploy/k3s/`](deploy/k3s/) manifests and see [`docs/k8
 |---|---|
 | [`docs/config-reference.md`](docs/config-reference.md) | Full schema, strict YAML, `templates:`, hot reload, FSM, drivers, admission, auth, lease API |
 | [`docs/modes.md`](docs/modes.md) | Switchable modes, progress/ETA fields, curl examples, Pi extension |
+| [`docs/routes.md`](docs/routes.md) | Static preferred lanes, auto candidates, fallback, and route reload behavior |
 | [`docs/k8s-pod.md`](docs/k8s-pod.md) | `k8s_pod` driver, k3s manifests, RBAC/NetworkPolicy/Ingress, malunggay walkthrough |
 | [`docs/langfuse-vela.md`](docs/langfuse-vela.md) | Prometheus, OTel/Langfuse, OpenAI/Vela/LiteLLM wiring, SSE/error details |
 | [`docs/cli.md`](docs/cli.md) | Every subcommand/flags, transcripts, development and layout |
